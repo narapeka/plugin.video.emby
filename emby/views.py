@@ -1,5 +1,7 @@
+from threading import Lock
 from urllib.parse import urlencode
 
+import xbmc
 import xbmcvfs
 from database import dbio
 from helper import utils
@@ -171,11 +173,17 @@ class Views:
         self.LibrarySynced = LibrarySynced
         self.API = API
         self.ViewItems = ViewItems
+        self.ViewOrder = {}
         self.NodesSynced = []
+        self.NodeUpdateLock = Lock()
 
     def update_nodes(self, RemoveEmpty=False):
+        with utils.SafeLock(self.NodeUpdateLock):
+            self._update_nodes(RemoveEmpty)
+
+    def _update_nodes(self, RemoveEmpty):
         Synced = {}
-        for LibraryId, _, ItemType, _ in self.LibrarySynced:
+        for LibraryId, _, ItemType, _ in tuple(self.LibrarySynced):
             Synced.setdefault(str(LibraryId), set()).add(ItemType)
 
         Nodes = []
@@ -220,6 +228,8 @@ class Views:
         elif self.ServerData["ServerId"] and RemoveEmpty:
             self.delete_root_nodes()
         self.NodesSynced = Nodes
+        if self.ViewOrder:
+            xbmc.executebuiltin("NotifyAll(plugin.service.emby-next-gen,OnLibraryViewOrderUpdated)")
 
     def delete_root_nodes(self):
         for Media, Content in (("video", "rootvideo"), ("music", "rootaudio")):
@@ -236,7 +246,8 @@ class Views:
             Folder += Directory
             Icon = Icon or {"movies": "DefaultMovies.png", "tvshows": "DefaultTVShows.png",
                             "musicvideos": "DefaultMusicVideos.png"}.get(ContentType, "DefaultMusicSongs.png")
-            write_index(Folder, f"EMBY: {Label} ({ContentType})", Icon)
+            ViewOrder = self.ViewOrder.get(LibraryId) if ContentType in ("movies", "tvshows") else None
+            write_index(Folder, f"EMBY: {Label} ({ContentType})", Icon, ViewOrder=ViewOrder)
             Nodes.append((Label, f"library://{Media}/{Directory}", Icon))
 
         Order = 0
@@ -425,6 +436,7 @@ class Views:
         else:
             return
 
+        self.ViewOrder = {Library['Id']: Position for Position, Library in enumerate(Libraries, 1)}
         for library in Libraries:
             if library['Type'] == 'Channel':
                 continue
@@ -453,17 +465,18 @@ class Views:
         else:
             ContentTypes = (LibraryType,)
 
-        for ContentType in ContentTypes:
-            Media = "music" if utils.ContentTypes.get(ContentType) == "audio" else "video"
-            Filename = f"emby_{ContentType}_{utils.valid_Filename(Name)}"
-            Folder = f"special://profile/library/{Media}/{Filename}/"
-            if LibraryType == "playlists":
-                _, Files = xbmcvfs.listdir(Folder)
-                for File in Files:
-                    if File.startswith(f"{self.ServerData['ServerId']}_") and File.endswith(".xml"):
-                        utils.delFile(Folder + File)
-            else:
-                utils.delFolder(Folder)
+        with utils.SafeLock(self.NodeUpdateLock):
+            for ContentType in ContentTypes:
+                Media = "music" if utils.ContentTypes.get(ContentType) == "audio" else "video"
+                Filename = f"emby_{ContentType}_{utils.valid_Filename(Name)}"
+                Folder = f"special://profile/library/{Media}/{Filename}/"
+                if LibraryType == "playlists":
+                    _, Files = xbmcvfs.listdir(Folder)
+                    for File in Files:
+                        if File.startswith(f"{self.ServerData['ServerId']}_") and File.endswith(".xml"):
+                            utils.delFile(Folder + File)
+                else:
+                    utils.delFolder(Folder)
 
 
 def genre_node_order(Name):
@@ -474,8 +487,9 @@ def genre_node_order(Name):
     return int("".join(f"{Alphabet.find(Letter) + 2:02d}" for Letter in Name[:4].ljust(4)))
 
 
-def write_index(Folder, Label, Icon, Order=0):
-    XML = XML_HEADER + f'<node order="{Order}">\n'
+def write_index(Folder, Label, Icon, Order=0, ViewOrder=None):
+    ViewOrderAttribute = f' embyvieworder="{ViewOrder}"' if ViewOrder is not None else ""
+    XML = XML_HEADER + f'<node order="{Order}"{ViewOrderAttribute}>\n'
     XML += f"    <label>{utils.encode_XML(Label)}</label>\n    <icon>{utils.encode_XML(Icon)}</icon>\n</node>"
     write_node(Folder, "index.xml", XML)
 

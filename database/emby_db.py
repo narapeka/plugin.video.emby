@@ -15,6 +15,10 @@ class EmbyDatabase:
         self.PendingPlaylistDeletes = {}
         self.PlaylistFiles = None
         self.MovieResumeOwnerPresence = {}
+        self.SyncKodiIds = {}
+        self.SyncKodiIdsComplete = set()
+        self.ExistingEmbyIds = {}
+        self.SyncDependencies = {}
 
     def write_playlist_file(self, Path, Data):
         if self.PlaylistFiles is None:
@@ -285,7 +289,6 @@ class EmbyDatabase:
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_EmbyLibraryMapping_EmbyMusicAlbumId_EmbyLibraryId on EmbyLibraryMapping (EmbyMusicAlbumId, EmbyLibraryId)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_EmbyLibraryMapping_EmbyMusicArtistId_EmbyLibraryId on EmbyLibraryMapping (EmbyMusicArtistId, EmbyLibraryId)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_EmbyLibraryMapping_EmbyMusicGenreId_EmbyLibraryId on EmbyLibraryMapping (EmbyMusicGenreId, EmbyLibraryId)")
-            self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_MediaSources_EmbyId on MediaSources (EmbyId)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_MediaSources_Path on MediaSources (Path)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_Movie_EmbyFolder on Movie (EmbyFolder)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_Video_EmbyFolder on Video (EmbyFolder)")
@@ -302,7 +305,11 @@ class EmbyDatabase:
             self.cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_RemoveItems_EmbyId_NullLibrary ON RemoveItems (EmbyId) WHERE EmbyLibraryId IS NULL")
             self.cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_UpdateItems_EmbyId_NullKodiDB ON UpdateItems (EmbyId) WHERE KodiDB IS NULL")
             if self.cursor.execute("PRAGMA schema_version").fetchone()[0] != SchemaVersion:
-                self.cursor.execute("ANALYZE")
+                AnalyzeBulkIndexes = getattr(self, "_AnalyzeBulkIndexes", None)
+                if AnalyzeBulkIndexes is None:
+                    self.cursor.execute("ANALYZE")
+                else:
+                    AnalyzeBulkIndexes(self.cursor)
                 self.cursor.connection.commit()
                 self.cursor.execute("BEGIN IMMEDIATE TRANSACTION")
         except Exception as Error:
@@ -312,7 +319,12 @@ class EmbyDatabase:
         try: # xbox issue
             for Table in ("Movie", "Series", "Season", "Episode"):
                 self.cursor.execute(f"DROP INDEX IF EXISTS idx_{Table}_KodiId")
-                self.cursor.execute(f"DROP INDEX IF EXISTS idx_{Table}_PresentationKey")
+            self.cursor.execute("DROP INDEX IF EXISTS idx_Episode_PresentationKey")
+            self.cursor.execute("DROP INDEX IF EXISTS idx_EmbyLibraryMapping_EmbyLibraryId")
+            self.cursor.execute("DROP INDEX IF EXISTS idx_EmbyLibraryMapping_EmbyId_EmbyMusicAlbumId_EmbyMusicArtistId_EmbyMusicGenreId")
+            self.cursor.execute("DROP INDEX IF EXISTS idx_EmbyLibraryMapping_EmbyMusicAlbumId_EmbyLibraryId")
+            self.cursor.execute("DROP INDEX IF EXISTS idx_EmbyLibraryMapping_EmbyMusicArtistId_EmbyLibraryId")
+            self.cursor.execute("DROP INDEX IF EXISTS idx_EmbyLibraryMapping_EmbyMusicGenreId_EmbyLibraryId")
             self.cursor.execute("DROP INDEX IF EXISTS idx_MediaSources_EmbyId")
             self.cursor.execute("DROP INDEX IF EXISTS idx_MediaSources_Path")
             self.cursor.execute("DROP INDEX IF EXISTS idx_Movie_EmbyFolder")
@@ -325,9 +337,6 @@ class EmbyDatabase:
             self.cursor.execute("DROP INDEX IF EXISTS idx_Audio_EmbyParentId")
             self.cursor.execute("DROP INDEX IF EXISTS idx_RemoveItems_EmbyId_NullLibrary")
             self.cursor.execute("DROP INDEX IF EXISTS idx_UpdateItems_EmbyId_NullKodiDB")
-            self.cursor.execute("ANALYZE")
-            self.cursor.connection.commit()
-            self.cursor.execute("BEGIN IMMEDIATE TRANSACTION")
         except Exception as Error:
             xbmc.log(f"EMBY.database.emby_db: Database delete index error: {Error}", xbmc.LOGERROR)
 
@@ -544,6 +553,22 @@ class EmbyDatabase:
         self.cursor.execute("SELECT EXISTS(SELECT 1 FROM RemoveItems)")
         return self.cursor.fetchone()[0]
 
+    def get_pending_jobs(self):
+        self.cursor.execute("""SELECT
+            EXISTS(SELECT 1 FROM UserdataItems),
+            EXISTS(SELECT 1 FROM RemoveItems),
+            EXISTS(SELECT 1 FROM UpdateItems),
+            EXISTS(SELECT 1 FROM LibraryRemove),
+            EXISTS(SELECT 1 FROM LibraryAdd)""")
+        Row = self.cursor.fetchone()
+        return {
+            "userdata": bool(Row[0]),
+            "remove": bool(Row[1]),
+            "update": bool(Row[2]),
+            "library_remove": bool(Row[3]),
+            "library_add": bool(Row[4]),
+        }
+
     def delete_RemoveItem(self, EmbyId):
         self.cursor.execute("DELETE FROM RemoveItems WHERE EmbyId = ? ", (EmbyId,))
 
@@ -612,7 +637,10 @@ class EmbyDatabase:
         return ReturnData
 
     def add_reference_audio(self, EmbyId, EmbyLibraryId, KodiIds, EmbyFolder, KodiPathId, EmbyLibraryIds, EmbyMusicAlbumId, EmbyMusicArtistIds, EmbyMusicGenreIds, EmbyParentId):
-        self.cursor.execute("INSERT OR REPLACE INTO Audio (EmbyId, KodiId, EmbyFolder, KodiPathId, LibraryIds, EmbyParentId) VALUES (?, ?, ?, ?, ?, ?)", (EmbyId, ",".join(KodiIds), EmbyFolder, KodiPathId, ",".join(EmbyLibraryIds), EmbyParentId))
+        self.cursor.execute("""INSERT INTO Audio (EmbyId, KodiId, EmbyFavourite, EmbyFolder, KodiPathId, LibraryIds, EmbyParentId) VALUES (?, ?, 0, ?, ?, ?, ?)
+            ON CONFLICT (EmbyId) DO UPDATE SET KodiId = excluded.KodiId, EmbyFolder = excluded.EmbyFolder,
+                KodiPathId = excluded.KodiPathId, LibraryIds = excluded.LibraryIds, EmbyParentId = excluded.EmbyParentId""",
+            (EmbyId, ",".join(KodiIds), EmbyFolder, KodiPathId, ",".join(EmbyLibraryIds), EmbyParentId))
         SQLData = [(EmbyLibraryId, EmbyId, 0, 0, 0)]
 
         if EmbyMusicAlbumId:
@@ -625,46 +653,62 @@ class EmbyDatabase:
             SQLData.append((EmbyLibraryId, EmbyId, 0, 0, EmbyMusicGenreId))
 
         self.cursor.executemany("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId, EmbyMusicAlbumId, EmbyMusicArtistId, EmbyMusicGenreId) VALUES (?, ?, ?, ?, ?)", SQLData)
+        self._record_existing_emby_id("Audio", EmbyId)
         del SQLData
 
 
     def add_reference_musicartist(self, EmbyId, EmbyLibraryId, KodiIds, EmbyLibraryIds):
-        self.cursor.execute("INSERT OR REPLACE INTO MusicArtist (EmbyId, KodiId, LibraryIds) VALUES (?, ?, ?)", (EmbyId, KodiIds, EmbyLibraryIds))
+        self.cursor.execute("""INSERT INTO MusicArtist (EmbyId, KodiId, EmbyFavourite, LibraryIds) VALUES (?, ?, 0, ?)
+            ON CONFLICT (EmbyId) DO UPDATE SET KodiId = excluded.KodiId, LibraryIds = excluded.LibraryIds""",
+            (EmbyId, KodiIds, EmbyLibraryIds))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._record_existing_emby_id("MusicArtist", EmbyId)
 
     def add_reference_musicgenre(self, EmbyId, EmbyLibraryId, KodiIds, EmbyArtwork, LibraryIds):
         self.cursor.execute("INSERT OR REPLACE INTO MusicGenre (EmbyId, KodiId, LibraryIds, EmbyArtwork) VALUES (?, ?, ?, ?)", (EmbyId, KodiIds, LibraryIds, EmbyArtwork))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._record_existing_emby_id("MusicGenre", EmbyId)
 
     def add_reference_musicalbum(self, EmbyId, EmbyLibraryId, KodiIds, EmbyLibraryIds, EmbyMusicArtistIds):
-        self.cursor.execute("INSERT OR REPLACE INTO MusicAlbum (EmbyId, KodiId, LibraryIds) VALUES (?, ?, ?)", (EmbyId, ",".join(KodiIds), ",".join(EmbyLibraryIds)))
+        self.cursor.execute("""INSERT INTO MusicAlbum (EmbyId, KodiId, EmbyFavourite, LibraryIds) VALUES (?, ?, 0, ?)
+            ON CONFLICT (EmbyId) DO UPDATE SET KodiId = excluded.KodiId, LibraryIds = excluded.LibraryIds""",
+            (EmbyId, ",".join(KodiIds), ",".join(EmbyLibraryIds)))
         SQLData = [(EmbyLibraryId, EmbyId, 0)]
 
         for EmbyMusicArtistId in EmbyMusicArtistIds:
             SQLData.append((EmbyLibraryId, EmbyId, EmbyMusicArtistId))
 
         self.cursor.executemany("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId, EmbyMusicArtistId) VALUES (?, ?, ?)", SQLData)
+        self._record_existing_emby_id("MusicAlbum", EmbyId)
         del SQLData
 
     def add_reference_episode(self, EmbyId, EmbyLibraryId, KodiId, KodiFileId, KodiParentId, EmbyPresentationKey, EmbyFolder, KodiPathId):
-        self.cursor.execute("INSERT OR REPLACE INTO Episode (EmbyId, KodiId, KodiFileId, KodiParentId, EmbyPresentationKey, EmbyFolder, KodiPathId) VALUES (?, ?, ?, ?, ?, ?, ?)", (EmbyId, KodiId, KodiFileId, KodiParentId, EmbyPresentationKey, EmbyFolder, KodiPathId))
+        self.cursor.execute("INSERT OR REPLACE INTO Episode (EmbyId, KodiId, EmbyFavourite, KodiFileId, KodiParentId, EmbyPresentationKey, EmbyFolder, KodiPathId) VALUES (?, ?, 0, ?, ?, ?, ?, ?)", (EmbyId, KodiId, KodiFileId, KodiParentId, EmbyPresentationKey, EmbyFolder, KodiPathId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._record_existing_emby_id("Episode", EmbyId)
 
     def add_reference_season(self, EmbyId, EmbyLibraryId, KodiId, KodiParentId, EmbyPresentationKey):
-        self.cursor.execute("INSERT OR REPLACE INTO Season (EmbyId, KodiId, KodiParentId, EmbyPresentationKey) VALUES (?, ?, ?, ?)", (EmbyId, KodiId, KodiParentId, EmbyPresentationKey))
+        self.cursor.execute("INSERT OR REPLACE INTO Season (EmbyId, KodiId, EmbyFavourite, KodiParentId, EmbyPresentationKey) VALUES (?, ?, 0, ?, ?)", (EmbyId, KodiId, KodiParentId, EmbyPresentationKey))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._set_sync_kodi_id("Season", EmbyId, KodiId)
+        self._record_existing_emby_id("Season", EmbyId)
 
     def add_reference_series(self, EmbyId, EmbyLibraryId, KodiId, EmbyPresentationKey, KodiPathId):
-        self.cursor.execute("INSERT OR REPLACE INTO Series (EmbyId, KodiId, EmbyPresentationKey, KodiPathId) VALUES (?, ?, ?, ?)", (EmbyId, KodiId, EmbyPresentationKey, KodiPathId))
+        self.cursor.execute("INSERT OR REPLACE INTO Series (EmbyId, KodiId, EmbyFavourite, EmbyPresentationKey, KodiPathId) VALUES (?, ?, 0, ?, ?)", (EmbyId, KodiId, EmbyPresentationKey, KodiPathId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._set_sync_kodi_id("Series", EmbyId, KodiId)
+        self._record_existing_emby_id("Series", EmbyId)
 
     def add_reference_boxset(self, EmbyId, EmbyLibraryId, KodiId, KodiParentId):
-        self.cursor.execute("INSERT OR REPLACE INTO BoxSet (EmbyId, KodiId, KodiParentId) VALUES (?, ?, ?)", (EmbyId, KodiId, KodiParentId))
+        self.cursor.execute("""INSERT INTO BoxSet (EmbyId, KodiId, EmbyFavourite, KodiParentId) VALUES (?, ?, 0, ?)
+            ON CONFLICT(EmbyId) DO UPDATE SET KodiId = excluded.KodiId, KodiParentId = excluded.KodiParentId""", (EmbyId, KodiId, KodiParentId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._record_existing_emby_id("BoxSet", EmbyId)
 
     def add_reference_movie(self, EmbyId, EmbyLibraryId, KodiId, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, TmdbId):
-        self.cursor.execute("INSERT OR REPLACE INTO Movie (EmbyId, KodiId, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, TmdbId) VALUES (?, ?, ?, ?, ?, ?, ?)", (EmbyId, KodiId, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, TmdbId))
+        self.cursor.execute("INSERT OR REPLACE INTO Movie (EmbyId, KodiId, EmbyFavourite, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, TmdbId) VALUES (?, ?, 0, ?, ?, ?, ?, ?)", (EmbyId, KodiId, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, TmdbId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._record_existing_emby_id("Movie", EmbyId)
 
     def add_reference_musicvideo(self, EmbyId, EmbyLibraryId, KodiId, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, LibraryIds, EmbyMusicArtistIds, EmbyMusicGenreIds):
         if KodiId:
@@ -672,7 +716,11 @@ class EmbyDatabase:
             KodiFileId = ",".join(KodiFileId)
             KodiPathId = ",".join(KodiPathId)
 
-        self.cursor.execute("INSERT OR REPLACE INTO MusicVideo (EmbyId, KodiId, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, LibraryIds) VALUES (?, ?, ?, ?, ?, ?, ?)", (EmbyId, KodiId, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, LibraryIds))
+        self.cursor.execute("""INSERT INTO MusicVideo (EmbyId, KodiId, EmbyFavourite, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, LibraryIds) VALUES (?, ?, 0, ?, ?, ?, ?, ?)
+            ON CONFLICT (EmbyId) DO UPDATE SET KodiId = excluded.KodiId, KodiFileId = excluded.KodiFileId,
+                EmbyPresentationKey = excluded.EmbyPresentationKey, EmbyFolder = excluded.EmbyFolder,
+                KodiPathId = excluded.KodiPathId, LibraryIds = excluded.LibraryIds""",
+            (EmbyId, KodiId, KodiFileId, EmbyPresentationKey, EmbyFolder, KodiPathId, LibraryIds))
         SQLData = [(EmbyLibraryId, EmbyId, 0, 0)]
 
         for EmbyMusicArtistId in EmbyMusicArtistIds:
@@ -682,34 +730,54 @@ class EmbyDatabase:
             SQLData.append((EmbyLibraryId, EmbyId, 0, EmbyMusicGenreId))
 
         self.cursor.executemany("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId, EmbyMusicArtistId, EmbyMusicGenreId) VALUES (?, ?, ?, ?)", SQLData)
+        self._record_existing_emby_id("MusicVideo", EmbyId)
         del SQLData
 
     def add_reference_video(self, EmbyId, EmbyLibraryId, KodiId, KodiFileId, EmbyParentId, EmbyPresentationKey, EmbyFolder, KodiPathId):
-        self.cursor.execute("INSERT OR REPLACE INTO Video (EmbyId, KodiId, KodiFileId, EmbyParentId, EmbyPresentationKey, EmbyFolder, KodiPathId) VALUES (?, ?, ?, ?, ?, ?, ?)", (EmbyId, KodiId, KodiFileId, EmbyParentId, EmbyPresentationKey, EmbyFolder, KodiPathId))
+        self.cursor.execute("INSERT OR REPLACE INTO Video (EmbyId, KodiId, EmbyFavourite, KodiFileId, EmbyParentId, EmbyPresentationKey, EmbyFolder, KodiPathId) VALUES (?, ?, 0, ?, ?, ?, ?, ?)", (EmbyId, KodiId, KodiFileId, EmbyParentId, EmbyPresentationKey, EmbyFolder, KodiPathId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._record_existing_emby_id("Video", EmbyId)
 
 
     def add_reference_folder(self, EmbyId, EmbyLibraryId, EmbyFolder, EmbyMetaData):
         self.cursor.execute("INSERT OR REPLACE INTO Folder (EmbyId, EmbyFolder, EmbyMetaData) VALUES (?, ?, ?)", (EmbyId, EmbyFolder, EmbyMetaData))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._record_existing_emby_id("Folder", EmbyId)
 
     def add_reference_metadata(self, EmbyId, EmbyLibraryId, EmbyType, KodiId):
         self.cursor.execute(f"INSERT OR REPLACE INTO {EmbyType} (EmbyId, KodiId) VALUES (?, ?)", (EmbyId, KodiId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._set_sync_kodi_id(EmbyType, EmbyId, KodiId)
+        self._record_existing_emby_id(EmbyType, EmbyId)
+
+    def add_reference_metadata_batch(self, EmbyLibraryId, EmbyType, Rows):
+        if not Rows:
+            return
+        self.cursor.executemany(f"INSERT OR REPLACE INTO {EmbyType} (EmbyId, KodiId) VALUES (?, ?)", Rows)
+        self.cursor.executemany("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)",
+                                ((EmbyLibraryId, EmbyId) for EmbyId, _ in Rows))
+        for EmbyId, KodiId in Rows:
+            self._set_sync_kodi_id(EmbyType, EmbyId, KodiId)
+            self._record_existing_emby_id(EmbyType, EmbyId)
 
     def add_reference_tag(self, EmbyId, EmbyLibraryId, KodiId, Memo, EmbyArtwork):
         self.cursor.execute("INSERT OR REPLACE INTO Tag (EmbyId, KodiId, Memo, EmbyArtwork) VALUES (?, ?, ?, ?)", (EmbyId, KodiId, Memo, EmbyArtwork))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._set_sync_kodi_id("Tag", EmbyId, KodiId)
+        self._record_existing_emby_id("Tag", EmbyId)
 
     def add_reference_genre(self, EmbyId, EmbyLibraryId, KodiId, EmbyArtwork):
         self.cursor.execute("INSERT OR REPLACE INTO Genre (EmbyId, KodiId, EmbyArtwork) VALUES (?, ?, ?)", (EmbyId, KodiId, EmbyArtwork))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._set_sync_kodi_id("Genre", EmbyId, KodiId)
+        self._record_existing_emby_id("Genre", EmbyId)
 
     def add_reference_playlist(self, EmbyId, EmbyLibraryId, KodiId, EmbyArtwork, EmbyLinkedId, Name):
         self.cursor.execute("""INSERT INTO Playlist (EmbyId, KodiId, EmbyArtwork, EmbyLinkedId, Name) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(EmbyId) DO UPDATE SET KodiId = excluded.KodiId, EmbyArtwork = excluded.EmbyArtwork,
                 EmbyLinkedId = excluded.EmbyLinkedId, Name = excluded.Name""", (EmbyId, KodiId, EmbyArtwork, EmbyLinkedId, Name))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._record_existing_emby_id("Playlist", EmbyId)
 
     def get_library_playlists(self, LibraryId):
         self.cursor.execute("""SELECT Playlist.EmbyLinkedId FROM Playlist
@@ -724,9 +792,12 @@ class EmbyDatabase:
     def add_reference_studio(self, EmbyId, EmbyLibraryId, KodiId, EmbyArtwork):
         self.cursor.execute("INSERT OR REPLACE INTO Studio (EmbyId, KodiId, EmbyArtwork) VALUES (?, ?, ?)", (EmbyId, KodiId, EmbyArtwork))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
+        self._set_sync_kodi_id("Studio", EmbyId, KodiId)
+        self._record_existing_emby_id("Studio", EmbyId)
 
-    def update_reference_video(self, EmbyId, EmbyParentId, EmbyPresentationKey, EmbyLibraryId):
-        self.cursor.execute("UPDATE Video SET EmbyParentId = ?, EmbyPresentationKey = ? WHERE EmbyId = ?", (EmbyParentId, EmbyPresentationKey, EmbyId))
+    def update_reference_video(self, EmbyId, EmbyParentId, EmbyPresentationKey, EmbyLibraryId, EmbyFolder):
+        self.cursor.execute("UPDATE Video SET EmbyParentId = ?, EmbyPresentationKey = ?, EmbyFolder = ? WHERE EmbyId = ?",
+                            (EmbyParentId, EmbyPresentationKey, EmbyFolder, EmbyId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
 
     def update_reference_studio(self, EmbyId, EmbyArtwork, EmbyLibraryId):
@@ -741,8 +812,9 @@ class EmbyDatabase:
         self.cursor.execute("UPDATE Tag SET EmbyArtwork = ?, Memo = ? WHERE EmbyId = ?", (EmbyArtwork, Memo, EmbyId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
 
-    def update_reference_musicvideo(self, EmbyId, EmbyPresentationKey, EmbyLibraryId, EmbyMusicArtistIds, EmbyMusicGenreIds):
-        self.cursor.execute("UPDATE MusicVideo SET EmbyPresentationKey = ? WHERE EmbyId = ?", (EmbyPresentationKey, EmbyId))
+    def update_reference_musicvideo(self, EmbyId, EmbyPresentationKey, EmbyLibraryId, EmbyMusicArtistIds, EmbyMusicGenreIds, EmbyFolder):
+        self.cursor.execute("UPDATE MusicVideo SET EmbyPresentationKey = ?, EmbyFolder = ? WHERE EmbyId = ?",
+                            (EmbyPresentationKey, EmbyFolder, EmbyId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
         SQLData = [(EmbyLibraryId, EmbyId, 0, 0)]
 
@@ -755,8 +827,9 @@ class EmbyDatabase:
         self.cursor.executemany("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId, EmbyMusicArtistId, EmbyMusicGenreId) VALUES (?, ?, ?, ?)", SQLData)
         del SQLData
 
-    def update_reference_movie(self, EmbyId, EmbyPresentationKey, EmbyLibraryId, TmdbId):
-        self.cursor.execute("UPDATE Movie SET EmbyPresentationKey = ?, TmdbId = ? WHERE EmbyId = ?", (EmbyPresentationKey, TmdbId, EmbyId))
+    def update_reference_movie(self, EmbyId, EmbyPresentationKey, EmbyLibraryId, TmdbId, EmbyFolder):
+        self.cursor.execute("UPDATE Movie SET EmbyPresentationKey = ?, TmdbId = ?, EmbyFolder = ? WHERE EmbyId = ?",
+                            (EmbyPresentationKey, TmdbId, EmbyFolder, EmbyId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
 
     def update_file_reference(self, EmbyId, EmbyType, KodiFileId, KodiPathId):
@@ -766,15 +839,18 @@ class EmbyDatabase:
     def update_deleted_musicvideo(self, EmbyId, KodiItemIds, KodiFileIds, KodiPathIds, EmbyLibraryIds):
         self.cursor.execute("UPDATE MusicVideo SET KodiId = ?, KodiFileId = ?, KodiPathId = ?, LibraryIds = ? WHERE EmbyId = ?", (KodiItemIds, KodiFileIds, KodiPathIds, EmbyLibraryIds, EmbyId))
 
-    def update_reference_episode(self, EmbyId, KodiParentId, EmbyPresentationKey, EmbyLibraryId):
-        self.cursor.execute("UPDATE Episode SET KodiParentId = ?, EmbyPresentationKey = ? WHERE EmbyId = ?", (KodiParentId, EmbyPresentationKey, EmbyId))
+    def update_reference_episode(self, EmbyId, KodiParentId, EmbyPresentationKey, EmbyLibraryId, EmbyFolder):
+        self.cursor.execute("UPDATE Episode SET KodiParentId = ?, EmbyPresentationKey = ?, EmbyFolder = ? WHERE EmbyId = ?",
+                            (KodiParentId, EmbyPresentationKey, EmbyFolder, EmbyId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
 
     def update_reference_musicgenre(self, EmbyId, EmbyArtwork, EmbyLibraryId):
         self.cursor.execute("UPDATE MusicGenre SET EmbyArtwork = ? WHERE EmbyId = ?", (EmbyArtwork, EmbyId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
 
-    def update_reference_audio(self, EmbyId, EmbyLibraryId, EmbyMusicAlbumId, EmbyMusicArtistIds, EmbyMusicGenreIds):
+    def update_reference_audio(self, EmbyId, EmbyLibraryId, EmbyMusicAlbumId, EmbyMusicArtistIds, EmbyMusicGenreIds, EmbyFolder, EmbyParentId):
+        self.cursor.execute("UPDATE Audio SET EmbyFolder = ?, EmbyParentId = COALESCE(?, EmbyParentId) WHERE EmbyId = ?",
+                            (EmbyFolder, EmbyParentId, EmbyId))
         SQLData = [(EmbyLibraryId, EmbyId, 0, 0, 0), (EmbyLibraryId, EmbyId, EmbyMusicAlbumId, 0, 0)]
 
         for EmbyMusicArtistId in EmbyMusicArtistIds:
@@ -1123,7 +1199,7 @@ class EmbyDatabase:
 
 
     def get_KodiSpecialTagIds(self):
-        self.cursor.execute("SELECT KodiId FROM Tag WHERE Memo = ? OR Memo = ?", ("library", "playlist"))
+        self.cursor.execute("SELECT KodiId FROM Tag WHERE Memo IN ('library', 'playlist', 'favorite') AND KodiId IS NOT NULL")
         return self.cursor.fetchall()
 
 
@@ -1211,15 +1287,30 @@ class EmbyDatabase:
 
     def get_LibraryIds_by_EmbyIds(self, EmbyIds):
         LibraryIds = {}
-
-        for EmbyId in EmbyIds:
-            self.cursor.execute("SELECT EmbyLibraryId FROM EmbyLibraryMapping WHERE EmbyId = ?", (EmbyId,))
-            Datas = self.cursor.fetchall()
-
-            if Datas:
-                LibraryIds[EmbyId] = Datas
+        EmbyIds = tuple(dict.fromkeys(EmbyIds))
+        for Index in range(0, len(EmbyIds), 500):
+            Batch = EmbyIds[Index:Index + 500]
+            Placeholders = ",".join("?" for _ in Batch)
+            self.cursor.execute(f"SELECT EmbyId, EmbyLibraryId FROM EmbyLibraryMapping WHERE EmbyId IN ({Placeholders})", Batch)
+            for EmbyId, LibraryId in self.cursor:
+                LibraryIds.setdefault(str(EmbyId), []).append((LibraryId,))
 
         return LibraryIds
+
+    def has_library_items(self, EmbyLibraryId, EmbyIds):
+        for Index in range(0, len(EmbyIds), 500):
+            Batch = EmbyIds[Index:Index + 500]
+            Placeholders = ",".join("?" * len(Batch))
+            self.cursor.execute(f"""
+                SELECT 1 FROM EmbyLibraryMapping
+                WHERE EmbyLibraryId = ? AND EmbyId IN ({Placeholders})
+                LIMIT 1
+            """, (EmbyLibraryId, *Batch))
+
+            if self.cursor.fetchone():
+                return True
+
+        return False
 
     def get_LibraryIds_by_EmbyId(self, EmbyId):
         self.cursor.execute("SELECT EmbyLibraryId FROM EmbyLibraryMapping WHERE EmbyId = ?", (EmbyId,))
@@ -1295,7 +1386,12 @@ class EmbyDatabase:
         else:
             Tables = [EmbyType]
 
+        Index = self.__dict__.get("ExistingEmbyIds")
+        EmbyIdStr = str(EmbyId) if Index else None
+
         for Table in Tables:
+            if Index and Table in Index and EmbyIdStr not in Index[Table]:
+                continue
             self.cursor.execute(f"SELECT * FROM {Table} WHERE EmbyId = ?", (EmbyId,))
             Data = self.cursor.fetchone()
 
@@ -1367,6 +1463,21 @@ class EmbyDatabase:
     def clear_movie_resume_owner(self, UserId, EmbyId):
         self.cursor.execute("DELETE FROM ResumeOwner WHERE UserId = ? AND MediaType = 'Movie' AND Provider = 'tmdb' AND EmbyId = ? AND RetiredEmbyId IS NULL", (UserId, EmbyId))
 
+    def prune_movie_resume_references(self, EmbyId):
+        # Keep ownership when a version was recreated with the same server identity.
+        self.cursor.execute("""
+            DELETE FROM ResumeOwner WHERE MediaType = 'Movie' AND EmbyId = ?
+                AND NOT EXISTS (SELECT 1 FROM Movie WHERE Movie.EmbyId = ResumeOwner.EmbyId
+                    AND Movie.TmdbId = ResumeOwner.ProviderId AND Movie.KodiId > 0 AND Movie.KodiFileId > 0)
+        """, (EmbyId,))
+        if self.cursor.rowcount:
+            self.MovieResumeOwnerPresence.clear()
+        self.cursor.execute("""
+            UPDATE ResumeOwner SET RetiredEmbyId = NULL WHERE MediaType = 'Movie' AND RetiredEmbyId = ?
+                AND NOT EXISTS (SELECT 1 FROM Movie WHERE Movie.EmbyId = ResumeOwner.RetiredEmbyId
+                    AND Movie.TmdbId = ResumeOwner.ProviderId AND Movie.KodiId > 0 AND Movie.KodiFileId > 0)
+        """, (EmbyId,))
+
     def get_movie_group_primary(self, KodiItemId, VersionCount):
         self.cursor.execute("SELECT movie.EmbyId FROM Movie AS movie JOIN MediaSources AS source USING(EmbyId) "
                             "WHERE movie.KodiId = ? GROUP BY movie.EmbyId HAVING COUNT(*) = ?",
@@ -1415,6 +1526,9 @@ class EmbyDatabase:
         return ""
 
     def get_item_exists_by_id(self, EmbyId, EmbyType):
+        Index = self.__dict__.get("ExistingEmbyIds")
+        if Index and EmbyType in Index:
+            return 1 if str(EmbyId) in Index[EmbyType] else 0
         self.cursor.execute(f"SELECT EXISTS(SELECT 1 FROM {EmbyType} WHERE EmbyId = ?)", (EmbyId, ))
         return self.cursor.fetchone()[0]
 
@@ -1534,7 +1648,7 @@ class EmbyDatabase:
 
         return Links
 
-    def remove_item(self, EmbyId, EmbyType, EmbyLibraryId):
+    def remove_item(self, EmbyId, EmbyType, EmbyLibraryId, *, RebuildingMovie=False):
         DeleteItem = True
 
         # Delete mapping item
@@ -1551,9 +1665,13 @@ class EmbyDatabase:
         # Delete content item
         if DeleteItem:
             self.cursor.execute(f"DELETE FROM {EmbyType} WHERE EmbyId = ?", (EmbyId,))
+            self.SyncKodiIds.pop((EmbyType, str(EmbyId)), None)
+            Index = self.__dict__.get("ExistingEmbyIds")
+            if Index is not None and EmbyType in Index:
+                Index[EmbyType].discard(str(EmbyId))
 
-            if EmbyType == "Movie":
-                self.cursor.execute("DELETE FROM ResumeOwner WHERE MediaType = 'Movie' AND EmbyId = ?", (EmbyId,))
+            if EmbyType == "Movie" and not RebuildingMovie:
+                self.prune_movie_resume_references(EmbyId)
 
             if EmbyType in ("Movie", "Video", "MusicVideo", "Episode", "Audio"):
                 self.remove_item_streaminfos(EmbyId)
@@ -1619,6 +1737,66 @@ class EmbyDatabase:
             return Data[0]
 
         return None
+
+    def _record_existing_emby_id(self, EmbyType, EmbyId):
+        Index = self.__dict__.get("ExistingEmbyIds")
+        if Index is not None and EmbyType in Index:
+            Known = Index[EmbyType]
+            if len(Known) >= 100000:
+                Index.pop(EmbyType, None)
+            else:
+                Known.add(str(EmbyId))
+
+    def enable_existing_id_index(self, EmbyType):
+        Index = self.__dict__.setdefault("ExistingEmbyIds", {})
+        if EmbyType in Index:
+            return
+        self.cursor.execute(f"SELECT EmbyId FROM {EmbyType}")
+        Rows = self.cursor.fetchall()
+        if len(Rows) >= 100000:
+            return
+        Index[EmbyType] = {str(Row[0]) for Row in Rows}
+
+    def preload_sync_kodi_ids(self, EmbyType):
+        Cache = self.__dict__.setdefault("SyncKodiIds", {})
+        Complete = self.__dict__.setdefault("SyncKodiIdsComplete", set())
+        if EmbyType in Complete:
+            return
+        self.cursor.execute(f"SELECT EmbyId, KodiId FROM {EmbyType}")
+        Rows = self.cursor.fetchall()
+        if len(Cache) + len(Rows) >= 65536:
+            return
+        for EmbyId, KodiId in Rows:
+            if KodiId:
+                Cache[(EmbyType, str(EmbyId))] = KodiId
+        Complete.add(EmbyType)
+
+    def _set_sync_kodi_id(self, EmbyType, EmbyId, KodiId):
+        Cache = self.__dict__.setdefault("SyncKodiIds", {})
+        Key = (EmbyType, str(EmbyId))
+        if KodiId:
+            if len(Cache) >= 65536:
+                Cache.clear()
+                Complete = self.__dict__.get("SyncKodiIdsComplete")
+                if Complete:
+                    Complete.clear()
+            Cache[Key] = KodiId
+        else:
+            Cache.pop(Key, None)
+
+    def get_sync_kodi_id(self, EmbyId, EmbyType):
+        # Only the sync writer uses this mapping cache, for the life of one connection.
+        Cache = self.__dict__.setdefault("SyncKodiIds", {})
+        Key = (EmbyType, str(EmbyId))
+        if Key in Cache:
+            return Cache[Key]
+        Complete = self.__dict__.get("SyncKodiIdsComplete")
+        if Complete and EmbyType in Complete:
+            return None
+        KodiId = self.get_KodiId_by_EmbyId_EmbyType(EmbyId, EmbyType)
+        if KodiId:
+            self._set_sync_kodi_id(EmbyType, EmbyId, KodiId)
+        return KodiId
 
     def get_similar_item(self, EmbyId, EmbyType):
         self.cursor.execute(f"""
@@ -1742,8 +1920,9 @@ class EmbyDatabase:
         self.cursor.execute("DELETE FROM AudioStreams WHERE EmbyId = ?", (EmbyId,))
         self.cursor.execute("DELETE FROM SubtitleStreams WHERE EmbyId = ?", (EmbyId,))
 
-    def add_streamdata(self, EmbyId, MediaSources):
-        self.remove_item_streaminfos(EmbyId)
+    def add_streamdata(self, EmbyId, MediaSources, *, Replace=True):
+        if Replace:
+            self.remove_item_streaminfos(EmbyId)
         SQLData = []
         SQLData1 = []
         SQLData2 = []

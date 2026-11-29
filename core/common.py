@@ -1,4 +1,3 @@
-import base64
 from urllib.parse import unquote, urlsplit
 import xbmc
 from helper import utils, copy, versions
@@ -21,7 +20,6 @@ ImageTagsMappings = {
     "MusicGenre": (('Primary', 'poster'), ('Disc', 'discart'), ('Logo', 'clearlogo'), ('Backdrop', 'fanart'), ('Primary', 'thumb'), ('Primary', 'landscape')),
     "Tag": (('Primary', 'poster'), ('Disc', 'discart'), ('Logo', 'clearlogo'), ('Backdrop', 'fanart'), ('Primary', 'thumb'), ('Primary', 'landscape')),
 }
-CachedItemsMissing = {}
 
 def load_ExistingItem(Item, Library, EmbyDB, EmbyType):
     if 'Id' not in Item:
@@ -479,40 +477,55 @@ def set_path_filename(Item, ServerId, MediaSource, isDynamic=False):
                     Item['KodiFilename'] = "unknown.iso"
 
             for MediaSourceItem in PlaybackSources:
-                IsRemote = MediaSourceItem.get('IsRemote', False)
+                IsRemote = "1" if MediaSourceItem.get('IsRemote', False) else "0"
+                SourceName = MediaSourceItem.get('Name', 'unknown')
+                if ':' in SourceName:
+                    SourceName = SourceName.replace(':', '<;>')
+                SourcePath = MediaSourceItem['Path']
+                if ':' in SourcePath:
+                    SourcePath = SourcePath.replace(':', '<;>')
 
-                if IsRemote:
-                    IsRemote = "1"
-                else:
-                    IsRemote = "0"
-
-                MediasourceString = f"{MediaSourceItem.get('Name', 'unknown').replace(':', '<;>')}:{MediaSourceItem['Size'] or 0}:{MediaSourceItem['Id']}:{MediaSourceItem['Path'].replace(':', '<;>')}:{MediaSourceItem.get('IntroStartPositionTicks', 0)}:{MediaSourceItem.get('IntroEndPositionTicks', 0)}:{MediaSourceItem.get('CreditsPositionTicks', 0)}:{IsRemote}"
+                MediasourceString = f"{SourceName}:{MediaSourceItem['Size'] or 0}:{MediaSourceItem['Id']}:{SourcePath}:{MediaSourceItem.get('IntroStartPositionTicks', 0)}:{MediaSourceItem.get('IntroEndPositionTicks', 0)}:{MediaSourceItem.get('CreditsPositionTicks', 0)}:{IsRemote}"
                 if len(PlaybackSources) > 1 and MediaSourceItem['Id'] in HttpIsoSources:
                     # Carry the decision only when the source will be chosen at playback.
                     MediasourceString += ":1"
-                SubData = [[], [], []]
+                KodiStreams = MediaSourceItem['KodiStreams']
+                VideoSub = []
+                AudioSub = []
+                SubSub = []
 
-                for KodiVideoStream in MediaSourceItem['KodiStreams']['Video']:
-                    SubData[0].append(f"{KodiVideoStream['codec'].replace(':', '<;>')}:{KodiVideoStream['BitRate'] or 0}:{KodiVideoStream['Index']}:{KodiVideoStream['width'] or 0}")
+                for KodiVideoStream in KodiStreams['Video']:
+                    Codec = KodiVideoStream['codec']
+                    if ':' in Codec:
+                        Codec = Codec.replace(':', '<;>')
+                    VideoSub.append(f"{Codec}:{KodiVideoStream['BitRate'] or 0}:{KodiVideoStream['Index']}:{KodiVideoStream['width'] or 0}")
 
-                for KodiAudioStream in MediaSourceItem['KodiStreams']['Audio']:
-                    SubData[1].append(f"{KodiAudioStream['DisplayTitle'].replace(':', '<;>')}:{KodiAudioStream['codec'].replace(':', '<;>')}:{KodiAudioStream['BitRate'] or 0}:{KodiAudioStream['Index']}")
+                for KodiAudioStream in KodiStreams['Audio']:
+                    DisplayTitle = KodiAudioStream['DisplayTitle']
+                    if ':' in DisplayTitle:
+                        DisplayTitle = DisplayTitle.replace(':', '<;>')
+                    Codec = KodiAudioStream['codec']
+                    if ':' in Codec:
+                        Codec = Codec.replace(':', '<;>')
+                    AudioSub.append(f"{DisplayTitle}:{Codec}:{KodiAudioStream['BitRate'] or 0}:{KodiAudioStream['Index']}")
 
-                for KodiSubtitleStream in MediaSourceItem['KodiStreams']['Subtitle']:
-                    if KodiSubtitleStream['forced']:
-                        isForced = 1
-                    else:
-                        isForced = 0
+                for KodiSubtitleStream in KodiStreams['Subtitle']:
+                    Lang = KodiSubtitleStream['language']
+                    if ':' in Lang:
+                        Lang = Lang.replace(':', '<;>')
+                    DisplayTitle = KodiSubtitleStream['DisplayTitle']
+                    if ':' in DisplayTitle:
+                        DisplayTitle = DisplayTitle.replace(':', '<;>')
+                    Codec = KodiSubtitleStream['codec']
+                    if ':' in Codec:
+                        Codec = Codec.replace(':', '<;>')
+                    isForced = 1 if KodiSubtitleStream['forced'] else 0
+                    SubSub.append(f"{Lang}:{DisplayTitle}:{KodiSubtitleStream['external']}:{KodiSubtitleStream['Index']}:{Codec}:{isForced}")
 
-                    SubData[2].append(f"{KodiSubtitleStream['language'].replace(':', '<;>')}:{KodiSubtitleStream['DisplayTitle'].replace(':', '<;>')}:{KodiSubtitleStream['external']}:{KodiSubtitleStream['Index']}:{KodiSubtitleStream['codec'].replace(':', '<;>')}:{isForced}")
-
-                SubData[0] = "><".join(SubData[0])
-                SubData[1] = "><".join(SubData[1])
-                SubData[2] = "><".join(SubData[2])
-                MetadataSub.append(f"{MediasourceString}<<{'<<'.join(SubData)}")
+                MetadataSub.append(f"{MediasourceString}<<{'><'.join(VideoSub)}<<{'><'.join(AudioSub)}<<{'><'.join(SubSub)}")
 
             MetadataSub = "<>".join(MetadataSub)
-            MetadataSub = base64.b16encode(MetadataSub.encode('utf-8')).decode('utf-8')
+            MetadataSub = MetadataSub.encode('utf-8').hex().upper()
             MetaFolder += f"-{MetadataSub}"
 
         if Item['Type'] == "Series":
@@ -598,102 +611,128 @@ def set_streams(Item):
         Item['MediaSources'] = Defaults + Others if Defaults else Others[-1:] + Others[:-1]
 
     # Streams
+    DoviProfiles = {'DoviProfile50': '5', 'DoviProfile76': '7', 'DoviProfile81': '8.1',
+                    'DoviProfile84': '8.4', 'DoviProfile92': '9.2', 'DoviProfile10': '10'}
     GroupedMovie = Item.get('Type') == "Movie" and len(Item['MediaSources']) > 1
+    ItemRunTimeTicks = Item.get('RunTimeTicks')
     for MediaSource in Item['MediaSources']:
-        KodiStreamVideoIndex = 0
-        KodiStreamAudioIndex = 0
-        KodiStreamSubtitleIndex = 0
-        MediaSource['Path'] = MediaSource.get('Path', "")
-        MediaSource['Size'] = MediaSource.get('Size', "")
-        DefaultRuntime = None if GroupedMovie and MediaSource['Type'] != "Default" else Item.get('RunTimeTicks')
+        if 'Path' not in MediaSource:
+            MediaSource['Path'] = ""
+        if 'Size' not in MediaSource:
+            MediaSource['Size'] = ""
+        DefaultRuntime = None if GroupedMovie and MediaSource['Type'] != "Default" else ItemRunTimeTicks
         RunTimeTicks = MediaSource.get('RunTimeTicks', DefaultRuntime)
 
         if RunTimeTicks:
-            MediaSource['KodiRunTimeTicks'] = round(float(RunTimeTicks / 10000000.0), 6)
+            MediaSource['KodiRunTimeTicks'] = round(RunTimeTicks / 10000000.0, 6)
         else:
             MediaSource['KodiRunTimeTicks'] = None
 
-        Video3DFormat = MediaSource.get('Video3DFormat', None)
-        MediaSource['KodiStreams'] = {'Subtitle': [], 'Audio': [], 'Video': []}
+        Video3DFormat = MediaSource.get('Video3DFormat')
+        VideoList = []
+        AudioList = []
+        SubList = []
+        MediaSource['KodiStreams'] = {'Subtitle': SubList, 'Audio': AudioList, 'Video': VideoList}
 
         for Stream in MediaSource['MediaStreams']:
-            Codec = Stream.get('Codec')
+            Codec = Stream.get('Codec') or Stream.get('CodecTag', "")
             StreamIndex = Stream.get('Index', "0")
 
-            if not Codec:
-                Codec = Stream.get('CodecTag', "")
-
             if Codec:
-                Codec = Codec.lower().replace("-", "")
+                Codec = Codec.lower()
+                if '-' in Codec:
+                    Codec = Codec.replace("-", "")
 
-            if Codec == "dts":
-                Profile = Stream.get('Profile', "").lower()
+                if Codec == "dts":
+                    Profile = Stream.get('Profile', "").lower()
 
-                if Profile == "dts-hd ma":
-                    Codec = "dtshd_ma"
-                elif Profile == "dts-hd hra":
-                    Codec = "dtshd_hra"
+                    if Profile == "dts-hd ma":
+                        Codec = "dtshd_ma"
+                    elif Profile == "dts-hd hra":
+                        Codec = "dtshd_hra"
 
-            if Stream['Type'] == "Audio" or Stream['Type'] == "Default":
-                MediaSource['KodiStreams']['Audio'].append({'SampleRate': Stream.get('SampleRate', None), 'BitRate': Stream.get('BitRate', None), 'codec': Codec, 'channels': Stream.get('Channels', None), 'language': Stream.get('Language', ""), 'Index': StreamIndex, 'DisplayTitle': Stream.get('DisplayTitle', "unknown.jpg").replace(chr(1), "").replace(chr(0), ""), 'default': Stream.get('IsDefault', False), 'hearingimpaired': Stream.get('IsHearingImpaired', False)})
-                KodiStreamAudioIndex += 1
-            elif Stream['Type'] == "Video":
-                StreamData = {'language': Stream.get('Language', ""),'hdrtype': None, 'hdrdetail': "", 'codec': Codec, 'height': Stream.get('Height', None), 'width': Stream.get('Width', None), 'BitRate': Stream.get('BitRate', None), 'Index': StreamIndex, 'aspect': None, 'stereomode': "", 'default': Stream.get('IsDefault', False), 'hearingimpaired': Stream.get('IsHearingImpaired', False)}
-                VideoRange = Stream.get('VideoRange', "").lower()
+            StreamType = Stream['Type']
+            if StreamType == "Audio" or StreamType == "Default":
+                DisplayTitle = Stream.get('DisplayTitle', "unknown.jpg")
+                if '\x01' in DisplayTitle or '\x00' in DisplayTitle:
+                    DisplayTitle = DisplayTitle.replace('\x01', "").replace('\x00', "")
+                AudioList.append({
+                    'SampleRate': Stream.get('SampleRate'),
+                    'BitRate': Stream.get('BitRate'),
+                    'codec': Codec,
+                    'channels': Stream.get('Channels'),
+                    'language': Stream.get('Language', ""),
+                    'Index': StreamIndex,
+                    'DisplayTitle': DisplayTitle,
+                    'default': Stream.get('IsDefault', False),
+                    'hearingimpaired': Stream.get('IsHearingImpaired', False),
+                })
+            elif StreamType == "Video":
+                Height = Stream.get('Height')
+                Width = Stream.get('Width')
+                HdrType = None
+                HdrDetail = ""
+                VideoRange = Stream.get('VideoRange')
+                if VideoRange:
+                    VideoRange = VideoRange.lower()
+                    if VideoRange == "hdr 10":
+                        HdrType = "hdr10"
+                    elif VideoRange == "hlg":
+                        HdrType = "hlg"
+                    elif VideoRange == "dolbyvision":
+                        HdrType = "dolbyvision"
+                        ExtendedVideoSubType = Stream.get('ExtendedVideoSubType')
+                        if ExtendedVideoSubType:
+                            HdrDetail = DoviProfiles.get(ExtendedVideoSubType, "")
 
-                if VideoRange == "hdr 10":
-                    StreamData['hdrtype'] = "hdr10"
-                elif VideoRange == "hlg":
-                    StreamData['hdrtype'] = "hlg"
-                elif VideoRange == "dolbyvision":
-                    StreamData['hdrtype'] = "dolbyvision"
-                    ExtendedVideoSubType = Stream.get('ExtendedVideoSubType', '')
+                StereoMode = ""
+                if Video3DFormat:
+                    if Video3DFormat in ('HalfSideBySide', 'FullSideBySide'):
+                        StereoMode = "left_right"
+                    elif Video3DFormat in ('HalfTopAndBottom', 'FullTopAndBottom'):
+                        StereoMode = "top_bottom"
 
-                    if ExtendedVideoSubType and ExtendedVideoSubType != 'None':
-                        if ExtendedVideoSubType == 'DoviProfile50':
-                            StreamData['hdrdetail'] = "5"
-                        elif ExtendedVideoSubType == 'DoviProfile76':
-                            StreamData['hdrdetail'] = "7"
-                        elif ExtendedVideoSubType == 'DoviProfile81':
-                            StreamData['hdrdetail'] = "8.1"
-                        elif ExtendedVideoSubType == 'DoviProfile84':
-                            StreamData['hdrdetail'] = "8.4"
-                        elif ExtendedVideoSubType == 'DoviProfile92':
-                            StreamData['hdrdetail'] = "9.2"
-                        elif ExtendedVideoSubType == 'DoviProfile10':
-                            StreamData['hdrdetail'] = "10"
-
-                if Video3DFormat in ('HalfSideBySide', 'FullSideBySide'):
-                    StreamData['stereomode'] = "left_right"
-                elif Video3DFormat in ('HalfTopAndBottom', 'FullTopAndBottom'):
-                    StreamData['stereomode'] = "top_bottom"
-
-                if "AspectRatio" in Stream:
-                    AspectRatio = Stream['AspectRatio'].split(':')
-
+                Aspect = None
+                AspectRaw = Stream.get("AspectRatio")
+                if AspectRaw:
+                    AspectRatio = AspectRaw.split(':')
                     if len(AspectRatio) != 2:
-                        AspectRatio = Stream['AspectRatio'].split('/')
+                        AspectRatio = AspectRaw.split('/')
+                    if len(AspectRatio) == 2 and is_number(AspectRatio[0]) and is_number(AspectRatio[1]):
+                        Denom = float(AspectRatio[1])
+                        if Denom > 0:
+                            Aspect = round(float(AspectRatio[0]) / Denom, 6)
 
-                    if len(AspectRatio) == 2 and is_number(AspectRatio[0]) and is_number(AspectRatio[1]) and float(AspectRatio[1]) > 0:
-                        StreamData['aspect'] = round(float(AspectRatio[0]) / float(AspectRatio[1]), 6)
+                if not Aspect and Height and Width:
+                    Aspect = round(float(Width) / float(Height), 6)
 
-                if not StreamData['aspect']:
-
-                    if 'Height' in Stream and Stream['Height'] and 'Width' in Stream and Stream['Width']:
-                        StreamData['aspect'] = round(float(Stream['Width']) / float(Stream['Height']), 6)
-
-                MediaSource['KodiStreams']['Video'].append(StreamData)
-                KodiStreamVideoIndex += 1
-            elif Stream['Type'] == "Subtitle":
-                IsExternal = Stream.get('IsExternal', False)
-
-                if IsExternal:
-                    IsExternal = "1"
-                else:
-                    IsExternal = "0"
-
-                MediaSource['KodiStreams']['Subtitle'].append({'Index': StreamIndex, 'language': Stream.get('Language', "undefined"), 'DisplayTitle': Stream.get('DisplayTitle', "undefined").replace(chr(1), "").replace(chr(0), ""), 'codec': Codec, 'external': IsExternal, 'forced': Stream.get('IsForced', False), 'default': Stream.get('IsDefault', False)})
-                KodiStreamSubtitleIndex += 1
+                VideoList.append({
+                    'language': Stream.get('Language', ""),
+                    'hdrtype': HdrType,
+                    'hdrdetail': HdrDetail,
+                    'codec': Codec,
+                    'height': Height,
+                    'width': Width,
+                    'BitRate': Stream.get('BitRate'),
+                    'Index': StreamIndex,
+                    'aspect': Aspect,
+                    'stereomode': StereoMode,
+                    'default': Stream.get('IsDefault', False),
+                    'hearingimpaired': Stream.get('IsHearingImpaired', False),
+                })
+            elif StreamType == "Subtitle":
+                DisplayTitle = Stream.get('DisplayTitle', "undefined")
+                if '\x01' in DisplayTitle or '\x00' in DisplayTitle:
+                    DisplayTitle = DisplayTitle.replace('\x01', "").replace('\x00', "")
+                SubList.append({
+                    'Index': StreamIndex,
+                    'language': Stream.get('Language', "undefined"),
+                    'DisplayTitle': DisplayTitle,
+                    'codec': Codec,
+                    'external': "1" if Stream.get('IsExternal', False) else "0",
+                    'forced': Stream.get('IsForced', False),
+                    'default': Stream.get('IsDefault', False),
+                })
 
 def set_RunTimeTicks(Item):
     if 'RunTimeTicks' in Item:
@@ -804,7 +843,10 @@ def set_common(Item, ServerId, DynamicNode, IncrementalSync):
 
     Item['ShortOverview'] = Item.get('ShortOverview', None)
     Item['Status'] = Item.get('Status', None)
-    Item['KodiLastScraped'] = utils.currenttime_kodi_format()
+    if DynamicNode or Item.get('Type') in ("MusicArtist", "MusicAlbum"):
+        Item['KodiLastScraped'] = utils.currenttime_kodi_format()
+    else:
+        Item['KodiLastScraped'] = ""
     Item['ProviderIds'] = Item.get('ProviderIds', {})
     Item['ProviderIds']['MusicBrainzTrack'] = Item['ProviderIds'].get('MusicBrainzTrack', None)
     Item['ProviderIds']['MusicBrainzAlbum'] = Item['ProviderIds'].get('MusicBrainzAlbum', None)
@@ -920,54 +962,59 @@ def set_chapters(Item, ServerId):
                 MediaSource['CreditsPositionTicks'] = Item['MediaSources'][0]['CreditsPositionTicks']
 
 def load_chapter(MediaSource, Chapter, Index, ServerId, ItemId, ChaptersGenerated):
-    Chapter["StartPositionTicks"] = round(float(Chapter.get("StartPositionTicks", 0) / 10000000))
+    StartTicks = round(Chapter.get("StartPositionTicks", 0) / 10000000)
+    Chapter["StartPositionTicks"] = StartTicks
     Id = MediaSource.get('ItemId', ItemId)
+    MarkerType = Chapter.get("MarkerType")
 
-    if "MarkerType" in Chapter and (Chapter['MarkerType'] == "IntroStart" or Chapter['MarkerType'] == "IntroEnd" or Chapter['MarkerType'] == "CreditsStart"):
-        if Chapter['MarkerType'] == "IntroStart":
-            MediaSource['IntroStartPositionTicks'] = Chapter["StartPositionTicks"]
-        elif Chapter['MarkerType'] == "IntroEnd":
-            MediaSource['IntroEndPositionTicks'] = Chapter["StartPositionTicks"]
-        elif Chapter['MarkerType'] == "CreditsStart":
-            MediaSource['CreditsPositionTicks'] = Chapter["StartPositionTicks"]
+    if MarkerType == "IntroStart":
+        MediaSource['IntroStartPositionTicks'] = StartTicks
+    elif MarkerType == "IntroEnd":
+        MediaSource['IntroEndPositionTicks'] = StartTicks
+    elif MarkerType == "CreditsStart":
+        MediaSource['CreditsPositionTicks'] = StartTicks
     else:
         if "Name" in Chapter:
-            Chapter['Name'] = Chapter['Name'].replace("-", " ")
+            Name = Chapter['Name']
+            if "-" in Name:
+                Name = Name.replace("-", " ")
+                Chapter['Name'] = Name
 
-            if Chapter['Name'] == "Title Sequence" or Chapter['Name'] == "End Credits" or Chapter['Name'] == "Intro Start" or Chapter['Name'] == "Intro End":
-                if Chapter['Name'] == "Intro Start" and not MediaSource['IntroStartPositionTicks']:
-                    MediaSource['IntroStartPositionTicks'] = Chapter["StartPositionTicks"]
-                elif Chapter['Name'] == "Intro End" and not MediaSource['IntroEndPositionTicks']:
-                    MediaSource['IntroEndPositionTicks'] = Chapter["StartPositionTicks"]
-                elif Chapter['Name'] == "End Credits" and not MediaSource['CreditsPositionTicks']:
-                    MediaSource['CreditsPositionTicks'] = Chapter["StartPositionTicks"]
-
-            elif not ChaptersGenerated:
+            if Name == "Intro Start":
+                if not MediaSource['IntroStartPositionTicks']:
+                    MediaSource['IntroStartPositionTicks'] = StartTicks
+            elif Name == "Intro End":
+                if not MediaSource['IntroEndPositionTicks']:
+                    MediaSource['IntroEndPositionTicks'] = StartTicks
+            elif Name == "End Credits":
+                if not MediaSource['CreditsPositionTicks']:
+                    MediaSource['CreditsPositionTicks'] = StartTicks
+            elif Name != "Title Sequence" and not ChaptersGenerated:
                 return
         else:
             Chapter["Name"] = "unknown"
 
-    if Chapter["StartPositionTicks"] not in MediaSource['KodiChapters']:
-        ChapterImage = utils.image_url(
+    KodiChapters = MediaSource['KodiChapters']
+    if StartTicks not in KodiChapters:
+        KodiChapters[StartTicks] = utils.image_url(
             ServerId, Id, 'Chapter', Chapter.get('ImageTag', 'noimage'), "", Index)
-        MediaSource['KodiChapters'][Chapter["StartPositionTicks"]] = ChapterImage
-
-    return
 
 # Detect generated chapters
 def is_generated_chapter_set(Chapters):
     Index = 0
     NamePrefix = None
-    MarkerTypes = ("IntroStart", "IntroEnd", "CreditsStart")
     MarkerNames = ("Title Sequence", "End Credits", "Intro Start", "Intro End")
 
     for Chapter in Chapters:
-        Name = Chapter.get("Name", "").replace("-", " ")
-
-        if Chapter.get("MarkerType") in MarkerTypes or Name in MarkerNames:
+        MarkerType = Chapter.get("MarkerType")
+        if MarkerType not in (None, "Chapter"):
             continue
 
-        if Chapter.get("MarkerType") not in (None, "Chapter"):
+        Name = Chapter.get("Name", "")
+        if "-" in Name:
+            Name = Name.replace("-", " ")
+
+        if Name in MarkerNames:
             continue
 
         if Chapter.get("StartPositionTicks", -1) != Index * 3000000000:
@@ -1015,66 +1062,86 @@ def set_KodiArtwork(Item, ServerId, DynamicNode):
         Item['KodiArtwork']['thumb'] = Item['KodiArtwork']['favourite']
         return
 
-    if Item['Type'] in ImageTagsMappings:
-        for ImageTagsMapping in ImageTagsMappings[Item['Type']]:
+    if Item['Type'] == "Person" and not Item['BackdropImageTags'] and 'PrimaryImageTag' not in Item:
+        PrimaryTag = Item['ImageTags'].get('Primary') if isinstance(Item['ImageTags'], dict) else None
+        if PrimaryTag and PrimaryTag != "None":
+            Url = utils.image_url(ServerId, Item['Id'], 'Primary', PrimaryTag, "Person")
+            Item['KodiArtwork']['poster'] = Url
+            Item['KodiArtwork']['thumb'] = Url
+            Item['KodiArtwork']['landscape'] = Url
+            Item['KodiArtwork']['favourite'] = Url
+        return
+
+    ItemType = Item['Type']
+    if ItemType in ImageTagsMappings:
+        Compiled = globals().setdefault("_ImageTagsMappingsCompiled", {})
+        Mappings = Compiled.get(ItemType)
+        if Mappings is None:
+            Mappings = tuple(
+                (Src, f"{Src}ImageTag", f"{Src}ItemId", f"{Src}ImageItemId", f"{Src}ImageTags", Dst)
+                for Src, Dst in ImageTagsMappings[ItemType]
+            )
+            Compiled[ItemType] = Mappings
+
+        KodiArtwork = Item['KodiArtwork']
+        Fanart = KodiArtwork["fanart"]
+        ImageTags = Item["ImageTags"]
+        ItemId = Item.get("Id")
+
+        for Src, ImageTagKey, ItemIdKey, AltItemIdKey, BackDropsKey, Dst in Mappings:
+            if Dst == "fanart":
+                if "fanart" in Fanart:
+                    continue
+            elif KodiArtwork[Dst]:
+                continue
+
             EmbyArtworkId = None
             EmbyArtworkTag = ""
 
-            if ImageTagsMapping[0] in Item["ImageTags"]:
-                if Item["ImageTags"][ImageTagsMapping[0]] and Item["ImageTags"][ImageTagsMapping[0]] != "None":
-                    EmbyArtworkTag = Item["ImageTags"][ImageTagsMapping[0]]
-                    EmbyArtworkId = Item['Id']
-            elif f"{ImageTagsMapping[0]}ImageTag" in Item:
-                ImageTagKey = f"{ImageTagsMapping[0]}ImageTag"
+            if Src in ImageTags:
+                TagVal = ImageTags[Src]
+                if TagVal and TagVal != "None":
+                    EmbyArtworkTag = TagVal
+                    EmbyArtworkId = ItemId
+            elif ImageTagKey in Item:
+                TagVal = Item[ImageTagKey]
+                if TagVal and TagVal != "None":
+                    EmbyArtworkTag = TagVal
 
-                if Item[ImageTagKey] and Item[ImageTagKey] != "None":
-                    EmbyArtworkTag = Item[ImageTagKey]
-
-                    if f"{ImageTagsMapping[0]}ItemId" in Item:
-                        EmbyArtworkId = Item[f"{ImageTagsMapping[0]}ItemId"]
-                    elif f"{ImageTagsMapping[0]}ImageItemId" in Item:
-                        EmbyArtworkId = Item[f"{ImageTagsMapping[0]}ImageItemId"]
-                    else:
-                        if ImageTagsMapping[0] == "SeriesPrimary":
-                            if "SeriesId" in Item:
-                                EmbyArtworkId = Item["SeriesId"]
-                        elif ImageTagsMapping[0] == "AlbumPrimary":
-                            if "AlbumId" in Item:
-                                EmbyArtworkId = Item["AlbumId"]
+                    if ItemIdKey in Item:
+                        EmbyArtworkId = Item[ItemIdKey]
+                    elif AltItemIdKey in Item:
+                        EmbyArtworkId = Item[AltItemIdKey]
+                    elif Src == "SeriesPrimary":
+                        EmbyArtworkId = Item.get("SeriesId")
+                    elif Src == "AlbumPrimary":
+                        EmbyArtworkId = Item.get("AlbumId")
 
             if DynamicNode:
-                if ImageTagsMapping[0] == "AlbumArtists" and "AlbumArtists" in Item and Item["AlbumArtists"] and Item["AlbumArtists"] != "None":
+                if Src == "AlbumArtists" and "AlbumArtists" in Item and Item["AlbumArtists"] and Item["AlbumArtists"] != "None":
                     EmbyArtworkId = Item["AlbumArtists"][0]['Id']
                     EmbyArtworkTag = ""
-                elif ImageTagsMapping[0] == "ArtistItems" and "ArtistItems" in Item and Item["ArtistItems"] and Item["ArtistItems"] != "None":
+                elif Src == "ArtistItems" and "ArtistItems" in Item and Item["ArtistItems"] and Item["ArtistItems"] != "None":
                     EmbyArtworkId = Item["ArtistItems"][0]['Id']
                     EmbyArtworkTag = ""
 
-            if f"{ImageTagsMapping[0]}ImageTags" in Item:
-                BackDropsKey = f"{ImageTagsMapping[0]}ImageTags"
-
-                if BackDropsKey == "ParentBackdropImageTags":
-                    EmbyBackDropsId = Item["ParentBackdropItemId"]
-                else:
-                    EmbyBackDropsId = Item.get("Id", None)
-
-                if EmbyBackDropsId:
-                    if Item[BackDropsKey] and Item[BackDropsKey] != "None":
-                        if ImageTagsMapping[1] == "fanart": # Keep only the first backdrop.
-                            if "fanart" not in Item['KodiArtwork']["fanart"]:
-                                Item['KodiArtwork']["fanart"]["fanart"] = utils.image_url(ServerId, EmbyBackDropsId, 'Backdrop', Item[BackDropsKey][0], Item.get("Type", ""))
-
-                        else:
-                            if not Item['KodiArtwork'][ImageTagsMapping[1]]:
-                                Item['KodiArtwork'][ImageTagsMapping[1]] = utils.image_url(ServerId, EmbyBackDropsId, ImageTagsMapping[0], Item[BackDropsKey][0], Item.get("Type", ""))
+            if BackDropsKey in Item:
+                BackDropsVal = Item[BackDropsKey]
+                if BackDropsVal and BackDropsVal != "None":
+                    EmbyBackDropsId = Item["ParentBackdropItemId"] if BackDropsKey == "ParentBackdropImageTags" else ItemId
+                    if EmbyBackDropsId:
+                        if Dst == "fanart": # Keep only the first backdrop.
+                            if "fanart" not in Fanart:
+                                Fanart["fanart"] = utils.image_url(ServerId, EmbyBackDropsId, 'Backdrop', BackDropsVal[0], ItemType)
+                        elif not KodiArtwork[Dst]:
+                            KodiArtwork[Dst] = utils.image_url(ServerId, EmbyBackDropsId, Src, BackDropsVal[0], ItemType)
 
             if EmbyArtworkId:
-                if ImageTagsMapping[1] == "fanart":
-                    if "fanart" not in Item['KodiArtwork']["fanart"]:
-                        Item['KodiArtwork']["fanart"]["fanart"] = utils.image_url(ServerId, EmbyArtworkId, ImageTagsMapping[0], EmbyArtworkTag, Item.get("Type", ""))
-                else:
-                    if not Item['KodiArtwork'][ImageTagsMapping[1]]:
-                        Item['KodiArtwork'][ImageTagsMapping[1]] = utils.image_url(ServerId, EmbyArtworkId, ImageTagsMapping[0], EmbyArtworkTag, Item.get("Type", ""))
+                if Dst == "fanart":
+                    if "fanart" not in Fanart:
+                        Fanart["fanart"] = utils.image_url(ServerId, EmbyArtworkId, Src, EmbyArtworkTag, ItemType)
+                elif not KodiArtwork[Dst]:
+                    KodiArtwork[Dst] = utils.image_url(ServerId, EmbyArtworkId, Src, EmbyArtworkTag, ItemType)
 
 
     if DynamicNode:
@@ -1124,7 +1191,8 @@ def delete_ContentItemMetadata(KodiItemId, SQLs, KodiType, All):
     SQLs["video"].delete_links_genres(KodiItemId, KodiType)
     SQLs["video"].delete_uniqueids(KodiItemId, KodiType)
     SQLs["video"].delete_ratings(KodiItemId, KodiType, All=All)
-    SQLs["video"].common_db.delete_artwork(KodiItemId, KodiType)
+    if All:
+        SQLs["video"].common_db.delete_artwork(KodiItemId, KodiType)
 
 def delete_ContentItemReferences(KodiItemId, KodiFileId, SQLs, KodiType, All, DeleteStreams):
     delete_ContentItemMetadata(KodiItemId, SQLs, KodiType, All)
@@ -1139,23 +1207,28 @@ def delete_ContentItemReferences(KodiItemId, KodiFileId, SQLs, KodiType, All, De
     SQLs["video"].delete_stacktimes(KodiFileId)
 
     if KodiType == "movie":
-        SQLs["video"].common_db.delete_artwork(KodiFileId, "videoversion")
+        if All:
+            SQLs["video"].common_db.delete_artwork(KodiFileId, "videoversion")
         SQLs["video"].delete_videoversion_by_KodiId_notKodiFileId_KodiType(KodiItemId, KodiFileId, KodiType)
 
 
 def set_VideoCommon(KodiItemId, KodiFileId, Item, SQLs, KodiType, PreserveFileState=False):
-    SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], KodiItemId, KodiType)
+    Artwork = SQLs["video"].common_db
+    if Item.get('UpdateItem'):
+        Artwork.replace_artwork(Item['KodiArtwork'], KodiItemId, KodiType)
+    else:
+        Artwork.add_artwork(Item['KodiArtwork'], KodiItemId, KodiType)
     SQLs["video"].add_countries_and_links(Item['ProductionLocations'], KodiItemId, KodiType)
 
     if not PreserveFileState:
         SQLs["video"].add_bookmarks(KodiFileId, Item['KodiRunTimeTicks'], Item['MediaSources'][0]['KodiChapters'])
-        SQLs["video"].add_streams(KodiFileId, Item['MediaSources'][0]['KodiStreams']['Video'], Item['MediaSources'][0]['KodiStreams']['Audio'], Item['MediaSources'][0]['KodiStreams']['Subtitle'], Item['KodiRunTimeTicks'])
+        SQLs["video"].add_streams(KodiFileId, Item['MediaSources'][0]['KodiStreams']['Video'], Item['MediaSources'][0]['KodiStreams']['Audio'], Item['MediaSources'][0]['KodiStreams']['Subtitle'], Item['KodiRunTimeTicks'], DeleteExisting=bool(Item.get('UpdateItem')))
 
         if "KodiStackTimes" in Item:
             SQLs["video"].add_stacktimes(KodiFileId, Item['KodiStackTimes'])
 
-def delete_ContentItem(KodiItemId, KodiFileId, Item, SQLs, KodiType, EmbyType):
-    Delete = SQLs['emby'].remove_item(Item['Id'], EmbyType, Item['LibraryId'])
+def delete_ContentItem(KodiItemId, KodiFileId, Item, SQLs, KodiType, EmbyType, *, RebuildingMovie=False):
+    Delete = SQLs['emby'].remove_item(Item['Id'], EmbyType, Item['LibraryId'], RebuildingMovie=RebuildingMovie)
 
     if Delete and KodiItemId:  # KodiItemId can be None for multiversion content
         delete_ContentItemReferences(KodiItemId, KodiFileId, SQLs, KodiType, True, True)
@@ -1208,53 +1281,64 @@ def set_MusicGenre_links(KodiItemId, SQLs, KodiType, MetaDataItems, Index):
                     SQLs["video"].add_genre_link(MetaDataItemKodiIds[1], KodiItemId, KodiType)
 
 def set_Genre_links(KodiItemId, SQLs, KodiType, MetaDataItems):
+    Rows = []
     for MetaDataItem in MetaDataItems:
-        MetaDataItemKodiId = SQLs["emby"].get_item_by_id(MetaDataItem['Id'], "Genre")
+        MetaDataItemKodiId = SQLs["emby"].get_sync_kodi_id(MetaDataItem['Id'], "Genre")
 
         if MetaDataItemKodiId:
-            SQLs["video"].add_genre_link(MetaDataItemKodiId[1], KodiItemId, KodiType)
+            Rows.append((MetaDataItemKodiId, KodiItemId, KodiType))
+    if Rows:
+        SQLs["video"].add_genre_links(Rows)
 
-def get_PersonMapping(EmbyId, SQLs, PersonMappings):
-    # Reuse only current-item records; leave non-string input handling to SQLite.
-    if PersonMappings is not None and type(EmbyId) is str and EmbyId in PersonMappings:
-        return PersonMappings[EmbyId]
-
-    return SQLs["emby"].get_item_by_id(EmbyId, "Person")
-
-def set_Writer_links(KodiItemId, SQLs, KodiType, MetaDataItems, PersonMappings=None):
+def set_Writer_links(KodiItemId, SQLs, KodiType, MetaDataItems):
+    Rows = []
     for MetaDataItem in MetaDataItems:
-        MetaDataItemKodiId = get_PersonMapping(MetaDataItem['Id'], SQLs, PersonMappings)
+        MetaDataItemKodiId = SQLs["emby"].get_sync_kodi_id(MetaDataItem['Id'], "Person")
 
         if MetaDataItemKodiId:
-            SQLs["video"].add_writer_link(MetaDataItemKodiId[1], KodiItemId, KodiType)
+            Rows.append((MetaDataItemKodiId, KodiItemId, KodiType))
+    if Rows:
+        SQLs["video"].add_writer_links(Rows)
 
-def set_Director_links(KodiItemId, SQLs, KodiType, MetaDataItems, PersonMappings=None):
+def set_Director_links(KodiItemId, SQLs, KodiType, MetaDataItems):
+    Rows = []
     for MetaDataItem in MetaDataItems:
-        MetaDataItemKodiId = get_PersonMapping(MetaDataItem['Id'], SQLs, PersonMappings)
+        MetaDataItemKodiId = SQLs["emby"].get_sync_kodi_id(MetaDataItem['Id'], "Person")
 
         if MetaDataItemKodiId:
-            SQLs["video"].add_director_link(MetaDataItemKodiId[1], KodiItemId, KodiType)
+            Rows.append((MetaDataItemKodiId, KodiItemId, KodiType))
+    if Rows:
+        SQLs["video"].add_director_links(Rows)
 
 def set_Studio_links(KodiItemId, SQLs, KodiType, MetaDataItems):
+    Rows = []
     for MetaDataItem in MetaDataItems:
-        MetaDataItemKodiId = SQLs["emby"].get_item_by_id(MetaDataItem['Id'], "Studio")
+        MetaDataItemKodiId = SQLs["emby"].get_sync_kodi_id(MetaDataItem['Id'], "Studio")
 
         if MetaDataItemKodiId:
-            SQLs["video"].add_studio_link(MetaDataItemKodiId[1], KodiItemId, KodiType)
+            Rows.append((MetaDataItemKodiId, KodiItemId, KodiType))
+    if Rows:
+        SQLs["video"].add_studio_links(Rows)
 
 def set_Tag_links(KodiItemId, SQLs, KodiType, MetaDataItems):
+    Rows = []
     for MetaDataItem in MetaDataItems:
-        MetaDataItemKodiId = SQLs["emby"].get_item_by_id(MetaDataItem['Id'], "Tag")
+        MetaDataItemKodiId = SQLs["emby"].get_sync_kodi_id(MetaDataItem['Id'], "Tag")
 
         if MetaDataItemKodiId:
-            SQLs["video"].add_tag_link(MetaDataItemKodiId[1], KodiItemId, KodiType)
+            Rows.append((MetaDataItemKodiId, KodiItemId, KodiType))
+    if Rows:
+        SQLs["video"].add_tag_links(Rows)
 
-def set_Actor_links(KodiItemId, SQLs, KodiType, MetaDataItems, PersonMappings=None):
+def set_Actor_links(KodiItemId, SQLs, KodiType, MetaDataItems):
+    Rows = []
     for Order, MetaDataItem in enumerate(MetaDataItems):
-        MetaDataItemKodiId = get_PersonMapping(MetaDataItem['Id'], SQLs, PersonMappings)
-
+        MetaDataItemKodiId = SQLs["emby"].get_sync_kodi_id(MetaDataItem['Id'], "Person")
         if MetaDataItemKodiId:
-            SQLs["video"].add_actor_link(MetaDataItemKodiId[1], KodiItemId, KodiType, MetaDataItem["Role"], Order)
+            Rows.append((MetaDataItemKodiId, KodiItemId, KodiType, MetaDataItem["Role"], Order))
+
+    if Rows:
+        SQLs["video"].add_actor_links(Rows)
 
 def set_Actor_MusicArtist_links(KodiItemId, SQLs, KodiType, MetaDataItems, LibraryId):
     for Order, MetaDataItem in enumerate(MetaDataItems):
@@ -1299,12 +1383,18 @@ def set_ItemsDependencies(Item, SQLs, WorkerObject, Library, EmbyType, Increment
         if EmbyType == "MusicAlbum":
             Exists = SQLs["emby"].get_item_exists_multi_library(Item[SubItemId], EmbyType, LibraryId)
         elif ExistingParents is not None and EmbyType in ("Series", "Season"):
-            Parent = SQLs["emby"].get_item_by_id(Item[SubItemId], EmbyType)
-            Exists = bool(Parent)
+            GetSyncId = getattr(SQLs["emby"], "get_sync_kodi_id", None)
+            CachedKodiId = GetSyncId(Item[SubItemId], EmbyType) if GetSyncId else None
+            if CachedKodiId:
+                Exists = True
+                ExistingParents[EmbyType] = (Item[SubItemId], CachedKodiId)
+            else:
+                Parent = SQLs["emby"].get_item_by_id(Item[SubItemId], EmbyType)
+                Exists = bool(Parent)
 
-            if Exists:
-                # A row with a NULL KodiId still counts as an existing dependency.
-                ExistingParents[EmbyType] = Parent
+                if Exists:
+                    # A row with a NULL KodiId still counts as an existing dependency.
+                    ExistingParents[EmbyType] = Parent
         else:
             Exists = SQLs["emby"].get_item_exists_by_id(Item[SubItemId], EmbyType)
 
@@ -1312,11 +1402,18 @@ def set_ItemsDependencies(Item, SQLs, WorkerObject, Library, EmbyType, Increment
             if ExistingParents is not None:
                 ExistingParents.clear()
 
-            SubItem = load_Item(Item[SubItemId], EmbyType, Library, "set_ItemsDependencies", LibraryId, SQLs)
+            SubItem = load_Item(Item[SubItemId], EmbyType, Library, LibraryId, SQLs)
 
             if SubItem:
                 SubItem['PlaylistId'] = PlaylistId
-                WorkerObject.change(SubItem, IncrementalSync)
+                if WorkerObject.change(SubItem, IncrementalSync) is not True:
+                    if EmbyType == "MusicAlbum":
+                        Persisted = SQLs["emby"].get_item_exists_multi_library(SubItem['Id'], EmbyType, LibraryId)
+                    else:
+                        GetSyncId = getattr(SQLs["emby"], "get_sync_kodi_id", None)
+                        Persisted = bool(GetSyncId(SubItem['Id'], EmbyType)) if GetSyncId else SQLs["emby"].get_item_exists_by_id(SubItem['Id'], EmbyType)
+                    if not Persisted:
+                        queue_dependency_update(SubItem, SQLs)
                 Item[SubItemId] = SubItem['Id']
             else:
                 AddSubItem = True
@@ -1354,17 +1451,23 @@ def set_ItemsDependencies(Item, SQLs, WorkerObject, Library, EmbyType, Increment
 
 def set_MetaItems(Item, SQLs, WorkerObject, Library, EmbyType, MetaDataId, KodiContentCategory, IncrementalSync, LibraryId):
     if EmbyType == "Studio":
+        if Item['Type'] == "MusicAlbum":
+            Item['Studio'] = " / ".join(Studio['Name'] for Studio in Item.get(MetaDataId) or () if Studio.get('Name')) or None
+            return
+
         StudioItems = (Item.get(MetaDataId) or []) if Item.get('Type') == "Series" else []
         Item['Studios'] = []
         Item['Studio'] = None
         for MetaItem in StudioItems:
             Record = SQLs["emby"].get_item_by_id(MetaItem['Id'], "Studio")
             if not Record:
-                SubItem = load_Item(MetaItem['Id'], "Studio", Library, "set_MetaItems", LibraryId, SQLs)
+                SubItem = load_Item(MetaItem['Id'], "Studio", Library, LibraryId, SQLs)
                 if SubItem:
                     SubItem['StudioForSeries'] = True
                     WorkerObject.change(SubItem, IncrementalSync)
                     Record = SQLs["emby"].get_item_by_id(MetaItem['Id'], "Studio")
+                    if not Record:
+                        queue_dependency_update(SubItem, SQLs)
             if Record:
                 SQLs["emby"].update_EmbyLibraryMapping(MetaItem['Id'], LibraryId)
                 if Record[1]:
@@ -1376,8 +1479,13 @@ def set_MetaItems(Item, SQLs, WorkerObject, Library, EmbyType, MetaDataId, KodiC
     Names = ()
 
     if MetaDataId not in Item or not Item[MetaDataId]:
+        if (Item.get('Type') == "Episode" and EmbyType == "Genre") or (Item.get('Type') == "Audio" and MetaDataId == "Composers"):
+            Item[MetaDataId] = []
+            Item[EmbyType] = ""
+            return
         AddSubItem = True
     else:
+        GetSyncId = getattr(SQLs["emby"], "get_sync_kodi_id", None)
         for MetaItem in Item[MetaDataId]:
             if KodiContentCategory in ("music", "video"): # content defined for video and/or music (content included in Kodi's MyMusic.db and MyVideo.db)
                 if KodiContentCategory == "music":
@@ -1386,21 +1494,31 @@ def set_MetaItems(Item, SQLs, WorkerObject, Library, EmbyType, MetaDataId, KodiC
                     Index = 1
 
                 Exists = SQLs["emby"].get_item_exists_multi_db(MetaItem['Id'], EmbyType, LibraryId, Index)
-            else: # global unique content
+            elif GetSyncId: # global unique content
+                Exists = bool(GetSyncId(MetaItem['Id'], EmbyType))
+            else:
                 Exists = SQLs["emby"].get_item_exists_by_id(MetaItem['Id'], EmbyType)
 
             if Exists:
                 Names += (MetaItem['Name'],)
                 continue
 
-            SubItem = load_Item(MetaItem["Id"], EmbyType, Library, "set_MetaItems", LibraryId, SQLs)
+            SubItem = load_Item(MetaItem["Id"], EmbyType, Library, LibraryId, SQLs)
 
             if SubItem:
                 Names += (MetaItem['Name'],)
 
-                if WorkerObject:
-                    WorkerObject.change(SubItem, IncrementalSync)
-
+                if not WorkerObject:
+                    queue_dependency_update(SubItem, SQLs)
+                elif WorkerObject.change(SubItem, IncrementalSync) is not True:
+                    if KodiContentCategory in ("music", "video"):
+                        Persisted = SQLs["emby"].get_item_exists_multi_db(SubItem['Id'], EmbyType, LibraryId, Index)
+                    elif GetSyncId:
+                        Persisted = bool(GetSyncId(SubItem['Id'], EmbyType))
+                    else:
+                        Persisted = SQLs["emby"].get_item_exists_by_id(SubItem['Id'], EmbyType)
+                    if not Persisted:
+                        queue_dependency_update(SubItem, SQLs)
 
                 continue
 
@@ -1418,71 +1536,128 @@ def set_MetaItems(Item, SQLs, WorkerObject, Library, EmbyType, MetaDataId, KodiC
 
     Item[EmbyType] = " / ".join(Names)
 
-def set_people(Item, SQLs, PersonObject, Library, IncrementalSync, PersonMappings=None):
-    Item['WritersItems'] = ()
-    Item['DirectorsItems'] = ()
-    Item['CastItems'] = ()
-    Writers = ()
-    Directors = ()
+def set_people(Item, SQLs, PersonObject, Library, IncrementalSync):
+    WritersItems = []
+    DirectorsItems = []
+    CastItems = []
+    Writers = []
+    Directors = []
     CastLimit = 20 if Item['Type'] in ("Movie", "Series") else None
 
     if Item['Type'] == "Episode":
         CastLimit = 0
 
     if "People" in Item:
-        for People in Item['People']:
-            PeopleType = People.get('Type')
+        EmbyDB = SQLs["emby"]
+        VideoDB = SQLs.get("video")
+        CanBatch = (
+            "999999999" in Library.LibrarySyncedNames
+            and hasattr(type(PersonObject), "add_people_batch")
+            and VideoDB is not None
+            and hasattr(type(VideoDB), "add_people")
+            and hasattr(type(EmbyDB), "add_reference_metadata_batch")
+            and hasattr(type(VideoDB.common_db), "add_artwork_rows")
+        )
 
-            # Filter before any database lookup or missing-person query.
-            if PeopleType in ("Actor", "GuestStar"):
-                if CastLimit is not None and len(Item['CastItems']) >= CastLimit:
-                    continue
-            elif PeopleType not in ("Writer", "Director"):
-                continue
+        if CanBatch:
+            Selected = []
+            PendingPeople = []
+            PendingIds = set()
+            CastCount = 0
+            GetSyncId = EmbyDB.get_sync_kodi_id
 
-            if People.get('Name') and People.get('Id'):
-                if PersonMappings is not None and type(People['Id']) is str:
-                    PersonData = get_PersonMapping(People['Id'], SQLs, PersonMappings)
-                    Exists = bool(PersonData)
+            for People in Item['People']:
+                PeopleType = People.get('Type')
 
-                    if Exists:
-                        PersonMappings[People['Id']] = PersonData
-                else:
-                    Exists = SQLs["emby"].get_item_exists_by_id(People['Id'], "Person")
-
-                if not Exists:
-                    # Creation can change mappings; never retain a missing-person snapshot.
-                    if PersonMappings is not None:
-                        PersonMappings.clear()
-
-                    # The work already supplies everything needed for the Kodi person record.
-                    SubItem = {'Id': People['Id'], 'Name': People['Name'], 'Type': "Person",
-                               'PersonForItem': True, 'ImageTags': {}}
-
-                    if People.get('PrimaryImageTag'):
-                        SubItem['ImageTags']['Primary'] = People['PrimaryImageTag']
-
-                    PersonObject.change(SubItem, IncrementalSync)
-
-                    if not SubItem.get('KodiItemId'):
+                if PeopleType in ("Actor", "GuestStar"):
+                    if CastLimit is not None and CastCount >= CastLimit:
                         continue
+                elif PeopleType not in ("Writer", "Director"):
+                    continue
 
+                PersonName = People.get('Name')
+                PersonId = People.get('Id')
+                if not (PersonName and PersonId):
+                    continue
+
+                if PeopleType in ("Actor", "GuestStar"):
+                    CastCount += 1
+
+                Selected.append(People)
+                PersonIdStr = str(PersonId)
+                if PersonIdStr not in PendingIds and not GetSyncId(PersonId, "Person"):
+                    PendingIds.add(PersonIdStr)
+                    PendingPeople.append(People)
+
+            if PendingPeople:
+                PersonObject.add_people_batch(PendingPeople)
+
+            for People in Selected:
+                if not GetSyncId(People['Id'], "Person"):
+                    continue
+
+                PeopleType = People.get('Type')
                 if PeopleType == "Writer":
-                    Item['WritersItems'] += ({"Name": People['Name'], "Id": People['Id'], "KodiType": "actor"},)
-                    Writers += (People['Name'],)
+                    WritersItems.append({"Name": People['Name'], "Id": People['Id'], "KodiType": "actor"})
+                    Writers.append(People['Name'])
                 elif PeopleType == "Director":
-                    Item['DirectorsItems'] += ({"Name": People['Name'], "Id": People['Id'], "KodiType": "actor"},)
-                    Directors += (People['Name'],)
-                elif People['Type'] in ("Actor", "GuestStar"):
+                    DirectorsItems.append({"Name": People['Name'], "Id": People['Id'], "KodiType": "actor"})
+                    Directors.append(People['Name'])
+                elif PeopleType in ("Actor", "GuestStar"):
                     if 'Role' in People:
                         role = People['Role']
                     else:
-                        if People['Type'] == "GuestStar":
+                        if PeopleType == "GuestStar":
                             role = "Guest Star"
                         else:
                             role = "Actor"
 
-                    Item['CastItems'] += ({"Name": People['Name'], "Id": People['Id'], "KodiType": "actor", "Role": role},)
+                    CastItems.append({"Name": People['Name'], "Id": People['Id'], "KodiType": "actor", "Role": role})
+        else:
+            for People in Item['People']:
+                PeopleType = People.get('Type')
+
+                # Filter before any database lookup or missing-person query.
+                if PeopleType in ("Actor", "GuestStar"):
+                    if CastLimit is not None and len(CastItems) >= CastLimit:
+                        continue
+                elif PeopleType not in ("Writer", "Director"):
+                    continue
+
+                if People.get('Name') and People.get('Id'):
+                    if not EmbyDB.get_sync_kodi_id(People['Id'], "Person"):
+                        # The work already supplies everything needed for the Kodi person record.
+                        SubItem = {'Id': People['Id'], 'Name': People['Name'], 'Type': "Person",
+                                   'PersonForItem': True, 'NewPerson': True, 'ImageTags': {}}
+
+                        if People.get('PrimaryImageTag'):
+                            SubItem['ImageTags']['Primary'] = People['PrimaryImageTag']
+
+                        PersonObject.change(SubItem, IncrementalSync)
+
+                        if not SubItem.get('KodiItemId'):
+                            continue
+
+                    if PeopleType == "Writer":
+                        WritersItems.append({"Name": People['Name'], "Id": People['Id'], "KodiType": "actor"})
+                        Writers.append(People['Name'])
+                    elif PeopleType == "Director":
+                        DirectorsItems.append({"Name": People['Name'], "Id": People['Id'], "KodiType": "actor"})
+                        Directors.append(People['Name'])
+                    elif People['Type'] in ("Actor", "GuestStar"):
+                        if 'Role' in People:
+                            role = People['Role']
+                        else:
+                            if People['Type'] == "GuestStar":
+                                role = "Guest Star"
+                            else:
+                                role = "Actor"
+
+                        CastItems.append({"Name": People['Name'], "Id": People['Id'], "KodiType": "actor", "Role": role})
+
+    Item['WritersItems'] = tuple(WritersItems)
+    Item['DirectorsItems'] = tuple(DirectorsItems)
+    Item['CastItems'] = tuple(CastItems)
 
     if Writers:
         Item['Writers'] = " / ".join(Writers)
@@ -1527,10 +1702,15 @@ def update_multiversion(EmbyDB, EmbyType, EmbyItemId, LibraryId, PresentationUni
                     EmbyDB.add_RemoveItem(StackedId[0], LibraryIdStacked[0])
                     EmbyDB.add_UpdateItem(StackedId[0], EmbyType, LibraryIdStacked[0])
 
-def update_boxsets(IncrementalSync, ParentId, LibraryId, SQLs, Library):
-    if IncrementalSync:
-        for BoxSet in Library.API.get_Items(ParentId, ("BoxSet",), True, {'GroupItemsIntoCollections': True}, "", None, True): # Workaround: Emby server does not respect ParentId without Userdata
-            SQLs["emby"].add_UpdateItem(BoxSet['Id'], "BoxSet", LibraryId)
+def update_boxsets(IncrementalSync, Item, SQLs, Library):
+    if not IncrementalSync:
+        return
+
+    BoxSetIds = Item.get('BoxSetUpdates')
+    if BoxSetIds is None:
+        BoxSetIds = Library.API.get_boxset_ids(Item['ParentId']) if Item.get('ParentId') else ()
+    for BoxSetId in BoxSetIds:
+        SQLs["emby"].add_UpdateItem(BoxSetId, "BoxSet", Item['LibraryId'])
 
 # Choose the item's primary image, including Studio's Thumb fallback.
 
@@ -1558,7 +1738,11 @@ def validate_FavoriteImage(Item):
 
 
 def add_multiversion(Item, EmbyType, Library, SQLs, EmbyMusicArtistIds, EmbyMusicGenreIds):
-    PlaybackSources = versions.sort_sources(Item['MediaSources'])
+    MediaSources = Item['MediaSources']
+    if len(MediaSources) == 1 and MediaSources[0].get('Type') == "Default":
+        return
+
+    PlaybackSources = versions.sort_sources(MediaSources)
     PreferredSourceId = PlaybackSources[0]['Id']
     MovieDefault = None
 
@@ -1568,13 +1752,14 @@ def add_multiversion(Item, EmbyType, Library, SQLs, EmbyMusicArtistIds, EmbyMusi
 
         # Get additional data, actually ParentId and probably PresentationUniqueKey could differ to item's core info
         if 'ItemId' not in MediaSource:
-            ItemReferenced = load_Item(MediaSource['Id'], EmbyType, Library, "add_multiversion", None, SQLs)
+            ItemReferenced = load_Item(MediaSource['Id'], EmbyType, Library, None, SQLs)
 
             if not ItemReferenced:  # Server restarted
                 xbmc.log(f"EMBY.core.common: Referenced media version not found: {MediaSource['Id']}", xbmc.LOGDEBUG)
                 continue
 
             EmbyId = ItemReferenced['Id']
+            queue_dependency_update(ItemReferenced, SQLs)
         else:
             EmbyId = MediaSource['ItemId']
 
@@ -1627,13 +1812,13 @@ def add_multiversion(Item, EmbyType, Library, SQLs, EmbyMusicArtistIds, EmbyMusi
             ItemReferenced['Id'] = EmbyIdBackup # workaround for Emby limitiation not unifying progress by version and not respecting subversion specific ItemId
             ItemReferenced['KodiPathId'] = SQLs['video'].get_add_path(ItemReferenced['KodiPath'], "movies")
             SQLs["video"].add_bookmarks(ItemReferenced['KodiFileId'], MediaSource['KodiRunTimeTicks'], MediaSource['KodiChapters'])
-            SQLs["video"].add_streams(ItemReferenced['KodiFileId'], MediaSource['KodiStreams']['Video'], MediaSource['KodiStreams']['Audio'], MediaSource['KodiStreams']['Subtitle'], MediaSource['KodiRunTimeTicks'])
+            SQLs["video"].add_streams(ItemReferenced['KodiFileId'], MediaSource['KodiStreams']['Video'], MediaSource['KodiStreams']['Audio'], MediaSource['KodiStreams']['Subtitle'], MediaSource['KodiRunTimeTicks'], DeleteExisting=False)
             SQLs["video"].common_db.add_artwork(ItemReferenced['KodiArtwork'], ItemReferenced['KodiFileId'], "videoversion")
             SQLs["video"].add_movie_version(Item['KodiItemId'], ItemReferenced['KodiFileId'], ItemReferenced['KodiPathId'], ItemReferenced['KodiFilename'], ItemReferenced['KodiDateCreated'], ItemReferenced['KodiStackedFilename'], MediaSource['Name'], "movie", "regular")
             SQLs['emby'].add_reference_movie(ItemReferenced['Id'], Item['LibraryId'], Item['KodiItemId'], ItemReferenced['KodiFileId'], ItemReferenced['PresentationUniqueKey'], MediaSource['Path'], ItemReferenced['KodiPathId'], Item['TmdbId'])
 
             if MediaSource['Id'] == PreferredSourceId:
-                MovieDefault = (ItemReferenced['KodiFileId'], ItemReferenced['KodiPathId'], ItemReferenced['KodiPath'])
+                MovieDefault = (ItemReferenced['KodiFileId'], ItemReferenced['KodiPathId'], ItemReferenced['KodiFullPath'])
         elif EmbyType == "Video":
             SQLs['emby'].add_reference_video(ItemReferenced['Id'], Item['LibraryId'], None, None, ItemReferenced['ParentId'], ItemReferenced['PresentationUniqueKey'], MediaSource['Path'], None)
 
@@ -1641,27 +1826,31 @@ def add_multiversion(Item, EmbyType, Library, SQLs, EmbyMusicArtistIds, EmbyMusi
     if MovieDefault:
         SQLs["video"].update_default_movieversion(Item['KodiItemId'], *MovieDefault)
 
-def load_Item(ItemId, EmbyType, Library, WorkerName, LibraryId, SQLs):
-    if ItemId in CachedItemsMissing:
-        Item = CachedItemsMissing[ItemId]
-        Item['LibraryId'] = LibraryId
+def load_Item(ItemId, EmbyType, Library, LibraryId, SQLs):
+    Dependencies = SQLs["emby"].SyncDependencies
+    Key = (EmbyType, str(ItemId))
+    if Key in Dependencies:
+        Item = copy.Object(Dependencies[Key])
     else:
         Item = Library.API.get_Item(ItemId, (EmbyType,), False, False, False, Strict=True)
 
         if Item:
-            Item['LibraryId'] = LibraryId
+            if len(Dependencies) >= 512:
+                Dependencies.clear()
+            Dependencies[Key] = copy.Object(Item)
 
-            if 'music' in SQLs and SQLs['music']:
-                KodiDB = 'music'
-            elif 'video' in SQLs and SQLs['video']:
-                KodiDB = 'video'
-            else:
-                KodiDB = ''
-
-            SQLs["emby"].add_UpdateItem(Item['Id'], Item['Type'], Item['LibraryId'], KodiDB) # Resync items (with userdata) but grouped (faster than single Id queries)
-            CachedItemsMissing[ItemId] = Item
-
+    if Item:
+        Item['LibraryId'] = LibraryId
     return Item
+
+def queue_dependency_update(Item, SQLs):
+    if SQLs.get('music'):
+        KodiDB = 'music'
+    elif SQLs.get('video'):
+        KodiDB = 'video'
+    else:
+        KodiDB = ''
+    SQLs["emby"].add_UpdateItem(Item['Id'], Item['Type'], Item['LibraryId'], KodiDB)
 
 def is_number(Value):
     return Value.replace('.', '', 1).isdigit()
@@ -1747,11 +1936,7 @@ def get_Ids_MultiContent(IdsStr):
 
 def add_Ids_MultiContent(Ids, Id, Index):
     Ids[Index].append(str(Id))
-    IdsTemp = copy.Object(Ids)
-    IdsTemp[1] = ",".join(Ids[1])
-    IdsTemp[0] = ",".join(Ids[0])
-    IdsTemp = ";".join(IdsTemp)
-    return IdsTemp
+    return f"{','.join(Ids[0])};{','.join(Ids[1])}"
 
 def del_Ids_MultiContent(Ids, Id, Index):
     SubIndex = Ids[Index].index(str(Id))

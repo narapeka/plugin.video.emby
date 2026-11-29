@@ -27,8 +27,6 @@ class WebSocket:
 
     def stop(self, SendWebsocketClose=True, DeleteConnection=True):
         self.Running = False
-        if utils.websocketenabled:
-            self.Common.WebsocketMessageQueue.put("QUIT")
 
         if "WEBSOCKET" in self.Common.Connection:
             self.close(SendWebsocketClose, DeleteConnection)
@@ -123,12 +121,31 @@ class WebSocket:
             self.Common.HTTPThreadsRunningCondition.notify_all()
 
     def listen(self):
+        try:
+            self.listen_connections()
+        except Exception as Error:
+            xbmc.log(f"EMBY.emby.websocket: Listener stopped: {type(Error).__name__}", xbmc.LOGERROR)
+            self.Common.WebsocketMessageQueue.put("DISCONNECTED")
+        finally:
+            try:
+                self.close(False)
+            finally:
+                self.disable_thread()
+
+    def sync_scheduled_tasks(self, Enabled=None):
+        if Enabled is None:
+            Enabled = bool(utils.PauseRefreshLibrary or utils.PauseRefreshChapterImages)
+        if Enabled:
+            return self.send('{"MessageType": "ScheduledTasksInfoStart", "Data": "0,1500"}', 0x1)
+        return self.send('{"MessageType": "ScheduledTasksInfoStop", "Data": ""}', 0x1)
+
+    def listen_connections(self):
+        ConnectedBefore = False
 
         while self.Running and self.ThreadRunning and self.Common.HTTP.Running:
 
             if self.Common.socket_open(self.Common.HTTP.ServerData['ServerUrl'], "WEBSOCKET", False):
-                if utils.sleep(1):
-                    self.disable_thread()
+                if not self.Running or not self.Common.HTTP.Running or utils.sleep(1):
                     return
 
                 continue
@@ -138,7 +155,6 @@ class WebSocket:
 
             with utils.SafeLock(self.Common.HTTP.Connecting):
                 if not self.ThreadRunning or not self.Common.HTTP.Running or "WEBSOCKET" not in self.Common.Connection:
-                    self.disable_thread()
                     return
 
                 self.Common.Connection["WEBSOCKET"]["RequestHeader"].update({"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Key": EncodingKey, "Sec-WebSocket-Version": "13"})
@@ -146,27 +162,29 @@ class WebSocket:
             StatusCode, _, Payload = self.Common.HTTP.socket_request("GET", f"embywebsocket?api_key={self.Common.HTTP.ServerData['AccessToken']}&deviceId={self.Common.HTTP.ServerData['DeviceId']}", {}, True, 12, 30, "WEBSOCKET", self.Common.HTTP.ServerData['ServerUrl'], False)
 
             if StatusCode == 601: # quit
-                self.disable_thread()
                 return
 
             if StatusCode != 101:
                 self.close(False)
 
-                if utils.sleep(1):
-                    self.disable_thread()
+                if not self.Running or not self.Common.HTTP.Running or utils.sleep(1):
                     return
 
                 continue
 
-            if not self.send('{"MessageType": "ScheduledTasksInfoStart", "Data": "0,1500"}', 0x1): # subscribe notifications
+            if (utils.PauseRefreshLibrary or utils.PauseRefreshChapterImages) and not self.sync_scheduled_tasks(True): # subscribe notifications
                 self.close()
                 continue
 
-            if "WEBSOCKET" not in self.Common.Connection:
-                continue
-
-            self.Common.Connection["WEBSOCKET"]["Socket"].settimeout(3)
+            with self.SendLock:
+                Connection = self.Common.Connection.get("WEBSOCKET")
+                if not self.Running or not Connection:
+                    return
+                Connection["Socket"].settimeout(3)
             self.Buffer = Payload
+            if ConnectedBefore:
+                self.Common.WebsocketMessageQueue.put("RECONNECTED")
+            ConnectedBefore = True
             LastReceived = LastPing = time.monotonic()
             ConnectionClosed = False
             ReconnectConnection = False
@@ -274,17 +292,10 @@ class WebSocket:
                 LastReceived = time.monotonic()
 
             if ConnectionClosed or ReconnectConnection:
-                if utils.sleep(1):
+                if not self.Running or not self.ThreadRunning or not self.Common.HTTP.Running or utils.sleep(1):
                     break
 
                 continue
-
-        self.disable_thread()
-        self.Running = False
-        self.ThreadRunning = False
-        with utils.SafeLock(self.Common.HTTPThreadsRunningCondition):
-            self.Common.HTTPThreadsRunningCondition.notify_all()
-
 
 def maskData(mask_key, data):
     if not data:

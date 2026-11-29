@@ -108,9 +108,19 @@ def _load_MetaData(Payload, isPicture, isAudio):
             raise ValueError("Incomplete media metadata")
 
         Data[4] = bytes.fromhex(Data[4]).decode('utf-8')
-        int(Data[1])
-        int(Data[2])
-        MetaData.update({'KodiId': Data[1], 'KodiFileId': Data[2]})
+        KodiIds = []
+        for Value in Data[1:3]:
+            if Data[0] in ('a', 'M') and (not Value or "," in Value):
+                # Older music paths contain no local ID or IDs from several libraries.
+                # Neither can safely identify a single local item or file.
+                if Value:
+                    for Part in Value.split(","):
+                        int(Part)
+                KodiIds.append("")
+            else:
+                int(Value)
+                KodiIds.append(Value)
+        MetaData.update({'KodiId': KodiIds[0], 'KodiFileId': KodiIds[1]})
 
         # Extract metatdata, sperators are <>, ><, <<, :
         MetadataSubs = Data[4].split("<>")

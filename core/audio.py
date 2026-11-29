@@ -19,7 +19,7 @@ class Audio:
         self.MusicGenreObject.update_SQLs(self.SQLs)
 
     def change(self, Item, IncrementalSync, PlaylistId=""):
-        if 'Path' not in Item:
+        if not common.verify_content(Item, "Audio"):
             return False
 
         if not common.load_ExistingItem(Item, self.Library, self.SQLs["emby"], "Audio"):
@@ -45,8 +45,6 @@ class Audio:
 
         common.set_streams(Item)
         common.set_chapters(Item, self.Library.ServerData['ServerId'])
-        common.set_path_filename(Item, self.Library.ServerData['ServerId'], None)
-        Item['KodiPathId'] = self.SQLs["music"].get_add_path(Item['KodiPath'])
 
         if Item['MediaSources'][0]['KodiStreams']['Audio']:
             Channels = Item['MediaSources'][0]['KodiStreams']['Audio'][0].get("channels", None)
@@ -67,22 +65,27 @@ class Audio:
                 return False
 
             UpdateItem = copy.Object(Item)
-            UpdateKodiItemIdCurrent = KodiItemIds[Index]
             UpdateItem['LibraryId'] = LibraryId
+            UpdateKodiItemIdCurrent = KodiItemIds[Index]
+            UpdateItem['KodiItemId'] = UpdateKodiItemIdCurrent
             common.set_path_filename(UpdateItem, self.Library.ServerData['ServerId'], None)
             UpdateItem['KodiPathId'] = self.SQLs["music"].get_add_path(UpdateItem['KodiPath'])
+            if LibraryId == Item['LibraryId']:
+                Item['KodiPath'] = UpdateItem['KodiPath']
+                Item['KodiFilename'] = UpdateItem['KodiFilename']
+                Item['KodiFullPath'] = UpdateItem['KodiFullPath']
+                Item['KodiPathId'] = UpdateItem['KodiPathId']
             EmbyMusicArtistIds, EmbyMusicGenreIds = self.set_metadata(UpdateItem, IncrementalSync)
-            self.SQLs["music"].common_db.delete_artwork(UpdateKodiItemIdCurrent, "song")
             self.SQLs["music"].delete_link_song_artist(UpdateKodiItemIdCurrent)
             KodiAlbumIds, KodiAlbumLibraryIds = self.SQLs["emby"].get_MusicAlbum_by_EmbyId(UpdateItem['MusicAlbumId'])
             KodiAlbumId = KodiAlbumIds[KodiAlbumLibraryIds.index(UpdateItem['LibraryId'])]
             self.SQLs["music"].update_album_info_by_audio(KodiAlbumId, UpdateItem['ParentIndexNumber'], UpdateItem['IndexNumber'], bool(PlaylistId))
             self.SQLs["music"].update_song(UpdateKodiItemIdCurrent, UpdateItem['KodiPathId'], KodiAlbumId, UpdateItem['ArtistItemsName'], UpdateItem['MusicGenre'], UpdateItem['Name'], UpdateItem['KodiDiscTrack'], UpdateItem['KodiRunTimeTicks'], UpdateItem['KodiPremiereDate'], UpdateItem['KodiProductionYear'], UpdateItem['KodiFilename'], UpdateItem['CommunityRating'], UpdateItem['Overview'], UpdateItem['KodiDateCreated'], BitRate, SampleRate, Channels, UpdateItem['ProviderIds']['MusicBrainzTrack'], UpdateItem['ArtistItemsSortName'], UpdateItem['KodiPath'], PlaylistId, AddPlaylistTag=LibraryId == Item['LibraryId'])
-            self.set_links(UpdateItem, UpdateKodiItemIdCurrent)
+            self.set_links(UpdateItem, UpdateKodiItemIdCurrent, Update=True)
             common.remove_old_EmbyMusicArtist(self.SQLs["emby"], UpdateItem['Id'], UpdateItem['LibraryId'], EmbyMusicArtistIds, self.MusicArtistObject, IncrementalSync)
             common.remove_old_EmbyMusicGenre(self.SQLs["emby"], UpdateItem['Id'], UpdateItem['LibraryId'], EmbyMusicGenreIds, self.MusicGenreObject, IncrementalSync)
             common.remove_old_EmbyMusicAlbum(self.SQLs["emby"], UpdateItem['Id'], UpdateItem['LibraryId'], UpdateItem["MusicAlbumId"], self.MusicAlbumObject, IncrementalSync)
-            self.SQLs["emby"].update_reference_audio(UpdateItem['Id'], UpdateItem['LibraryId'], UpdateItem['MusicAlbumId'], EmbyMusicArtistIds, EmbyMusicGenreIds)
+            self.SQLs["emby"].update_reference_audio(UpdateItem['Id'], UpdateItem['LibraryId'], UpdateItem['MusicAlbumId'], EmbyMusicArtistIds, EmbyMusicGenreIds, UpdateItem['Path'], UpdateItem.get('ParentId'))
 
             del UpdateItem
 
@@ -92,7 +95,14 @@ class Audio:
             KodiAlbumIds, KodiAlbumLibraryIds = self.SQLs["emby"].get_MusicAlbum_by_EmbyId(Item['MusicAlbumId'])
             KodiAlbumId = KodiAlbumIds[KodiAlbumLibraryIds.index(Item['LibraryId'])]
             self.SQLs["music"].update_album_info_by_audio(KodiAlbumId, Item['ParentIndexNumber'], Item['IndexNumber'], bool(PlaylistId))
-            KodiItemIdCurrent = self.SQLs["music"].add_song(Item['KodiPathId'], KodiAlbumId, Item['ArtistItemsName'], Item['MusicGenre'], Item['Name'], Item['KodiDiscTrack'], Item['KodiRunTimeTicks'], Item['KodiPremiereDate'], Item['KodiProductionYear'], Item['KodiFilename'], Item['CommunityRating'], Item['Overview'], Item['KodiDateCreated'], BitRate, SampleRate, Channels, Item['ProviderIds']['MusicBrainzTrack'], Item['ArtistItemsSortName'], Item['LibraryId'], PlaylistId)
+            NewSong = dict(Item, KodiItemId=self.SQLs["music"].create_entry_song())
+            common.set_path_filename(NewSong, self.Library.ServerData['ServerId'], None)
+            NewSong['KodiPathId'] = self.SQLs["music"].get_add_path(NewSong['KodiPath'])
+            KodiItemIdCurrent = self.SQLs["music"].add_song(NewSong['KodiPathId'], KodiAlbumId, Item['ArtistItemsName'], Item['MusicGenre'], Item['Name'], Item['KodiDiscTrack'], Item['KodiRunTimeTicks'], Item['KodiPremiereDate'], Item['KodiProductionYear'], NewSong['KodiFilename'], Item['CommunityRating'], Item['Overview'], Item['KodiDateCreated'], BitRate, SampleRate, Channels, Item['ProviderIds']['MusicBrainzTrack'], Item['ArtistItemsSortName'], Item['LibraryId'], PlaylistId, KodiItemId=NewSong['KodiItemId'])
+            if KodiItemIdCurrent is None:
+                return False
+
+            Item.update(NewSong)
             Item['LibraryIds'] = common.add_Ids_SingleContent(LibraryIds, Item['LibraryId'])
             Item['KodiItemId'] = common.add_Ids_SingleContent(KodiItemIds, KodiItemIdCurrent)
             self.SQLs["emby"].add_reference_audio(Item['Id'], Item['LibraryId'], KodiItemIds, Item['Path'], Item['KodiPathId'], LibraryIds, Item['MusicAlbumId'], EmbyMusicArtistIds, EmbyMusicGenreIds, Item['ParentId'])
@@ -111,11 +121,14 @@ class Audio:
         common.get_MusicArtistInfos(Item, "ArtistItems", self.SQLs)
         return EmbyMusicArtistIds, EmbyMusicGenreIds
 
-    def set_links(self, Item, KodiItemIdCurrent):
+    def set_links(self, Item, KodiItemIdCurrent, *, Update=False):
         common.set_MusicArtist_links(KodiItemIdCurrent, self.SQLs, Item["ArtistItems"], Item['LibraryId'], 1)
         common.set_MusicArtist_links(KodiItemIdCurrent, self.SQLs, Item["Composers"], Item['LibraryId'], 2)
         common.set_MusicGenre_links(KodiItemIdCurrent, self.SQLs, "song", Item["GenreItems"], 0)
-        self.SQLs["music"].common_db.add_artwork(Item['KodiArtwork'], KodiItemIdCurrent, "song")
+        if Update:
+            self.SQLs["music"].common_db.replace_artwork(Item['KodiArtwork'], KodiItemIdCurrent, "song")
+        else:
+            self.SQLs["music"].common_db.add_artwork(Item['KodiArtwork'], KodiItemIdCurrent, "song")
 
     def userdata(self, Item, IncrementalSync, UpdateKodiFavorite):
         if not common.verify_KodiIds(Item, IncrementalSync, False):

@@ -887,3 +887,31 @@ msgstr "确认并退出"
 msgctxt "#33921"
 msgid "Emby add-on setup is complete.\nRestart Kodi to connect to your server."
 msgstr "Emby 插件首次配置已完成。\n请重新启动 Kodi 以连接服务器。"
+
+msgctxt "#33922"
+msgid "Rebuilding indexes"
+msgstr "正在重建索引"
+
+msgctxt "#33923"
+msgid "Updating query statistics"
+msgstr "正在更新查询统计"
+
+msgctxt "#33924"
+msgid "Saving database"
+msgstr "正在保存数据库"
+
+msgctxt "#33925"
+msgid "Library sync complete"
+msgstr "媒体库同步完成"
+
+msgctxt "#33926"
+msgid "Kodi video database"
+msgstr "Kodi 视频数据库"
+
+msgctxt "#33927"
+msgid "Kodi music database"
+msgstr "Kodi 音乐数据库"
+
+msgctxt "#33928"
+msgid "Emby database"
+msgstr "Emby 数据库"

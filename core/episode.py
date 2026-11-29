@@ -44,10 +44,8 @@ class Episode:
         common.set_chapters(Item, self.Library.ServerData['ServerId'])
         common.set_MetaItems(Item, self.SQLs, self.GenreObject, self.Library, "Genre", "GenreItems", "", IncrementalSync, Item['LibraryId'])
         common.set_MetaItems(Item, self.SQLs, self.StudioObject, self.Library, "Studio", "Studios", "", IncrementalSync, Item['LibraryId'])
-        self.SQLs["emby"].add_streamdata(Item['Id'], Item['MediaSources'])
-        PersonMappings = {}
-        common.set_people(Item, self.SQLs, self.PersonObject, self.Library,
-                          IncrementalSync, PersonMappings)
+        self.SQLs["emby"].add_streamdata(Item['Id'], Item['MediaSources'], Replace=Item['UpdateItem'] or IncrementalSync)
+        common.set_people(Item, self.SQLs, self.PersonObject, self.Library, IncrementalSync)
         common.set_common(Item, self.Library.ServerData['ServerId'], False, IncrementalSync)
         ExistingParents = {}
         common.set_ItemsDependencies(Item, self.SQLs, self.SeriesObject, self.Library,
@@ -61,16 +59,12 @@ class Episode:
             Item['KodiParentId'] = ExistingParents["Series"][1]
             KodiSeasonId = ExistingParents["Season"][1]
         else:
-            PersonMappings.clear()
             Item['KodiParentId'] = self.SQLs["emby"].get_KodiId_by_EmbyId_EmbyType(
                 Item['SeriesId'], "Series")
             KodiSeasonId = self.SQLs["emby"].get_KodiId_by_EmbyId_EmbyType(
                 Item['SeasonId'], "Season")
-        SeasonNumber = self.SQLs["video"].get_season_number(KodiSeasonId)
-
-        # Check if ParentIndexNumber (Season number) not in Kodi database
         if not Item['ParentIndexNumber'] and Item['ParentIndexNumber'] != 0:
-            Item['ParentIndexNumber'] = SeasonNumber
+            Item['ParentIndexNumber'] = self.SQLs["video"].get_season_number(KodiSeasonId)
 
         PreserveFileState = False
         if Item['UpdateItem']:
@@ -94,18 +88,15 @@ class Episode:
                                PreserveFileState=PreserveFileState)
         common.set_Genre_links(Item['KodiItemId'], self.SQLs, "episode", Item["GenreItems"])
         common.set_Studio_links(Item['KodiItemId'], self.SQLs, "episode", Item["Studios"])
-        common.set_Actor_links(Item['KodiItemId'], self.SQLs, "episode", Item["CastItems"],
-                               PersonMappings)
-        common.set_Writer_links(Item['KodiItemId'], self.SQLs, "episode", Item["WritersItems"],
-                                PersonMappings)
-        common.set_Director_links(Item['KodiItemId'], self.SQLs, "episode", Item["DirectorsItems"],
-                                  PersonMappings)
+        common.set_Actor_links(Item['KodiItemId'], self.SQLs, "episode", Item["CastItems"])
+        common.set_Writer_links(Item['KodiItemId'], self.SQLs, "episode", Item["WritersItems"])
+        common.set_Director_links(Item['KodiItemId'], self.SQLs, "episode", Item["DirectorsItems"])
         Item['KodiUniqueId'] = self.SQLs["video"].add_uniqueids(Item['KodiItemId'], Item['ProviderIds'], "episode", 'tvdb')
         Item['KodiRatingId'] = self.SQLs["video"].add_ratings(Item['KodiItemId'], "episode", "default", Item['CommunityRating'])
 
         if Item['UpdateItem']:
             self.SQLs["video"].update_episode(Item['KodiItemId'], Item['KodiFileId'], Item['Name'], Item['Overview'], Item['KodiRatingId'], Item['Writers'], Item['KodiPremiereDate'], Item['KodiArtwork']['thumb'], Item['KodiRunTimeTicks'], Item['Directors'], Item['ParentIndexNumber'], Item['IndexNumber'], Item['OriginalTitle'], Item['SortParentIndexNumber'], Item['SortIndexNumber'], Item['KodiPath'], Item['KodiFilename'], Item['KodiPathId'], Item['KodiUniqueId'], Item['KodiParentId'], KodiSeasonId, Item['KodiStackedFilename'], Item['KodiDateCreated'], Item['KodiFullPath'])
-            self.SQLs["emby"].update_reference_episode(Item['Id'], Item['KodiParentId'], Item['PresentationUniqueKey'], Item['LibraryId'])
+            self.SQLs["emby"].update_reference_episode(Item['Id'], Item['KodiParentId'], Item['PresentationUniqueKey'], Item['LibraryId'], Item['Path'])
 
         else:
             self.SQLs["video"].add_episode(Item['KodiItemId'], Item['KodiFileId'], Item['Name'], Item['Overview'], Item['KodiRatingId'], Item['Writers'], Item['KodiPremiereDate'], Item['KodiArtwork']['thumb'], Item['KodiRunTimeTicks'], Item['Directors'], Item['ParentIndexNumber'], Item['IndexNumber'], Item['OriginalTitle'], Item['SortParentIndexNumber'], Item['SortIndexNumber'], Item['KodiFullPath'], Item['KodiPathId'], Item['KodiUniqueId'], Item['KodiParentId'], KodiSeasonId, Item['KodiFilename'], Item['KodiDateCreated'], Item['KodiStackedFilename'])

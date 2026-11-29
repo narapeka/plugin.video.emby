@@ -11,6 +11,7 @@ class Movies:
         self.TagObject = tag.Tag(Library, SQLs)
         self.StudioObject = studio.Studio(Library, SQLs)
         self.PersonObject = person.Person(Library, SQLs)
+        self.RefreshedMovieIds = None
 
     def update_SQLs(self, SQLs): # When paused, databases are closed and re-opened -> Update database
         self.SQLs = SQLs
@@ -35,7 +36,8 @@ class Movies:
                 if PrimaryId and str(PrimaryId) != str(Item['Id']):
                     # Emby returns the same group with the queried alternate marked as default.
                     # Refresh it through the cached primary so the group's files stay in place.
-                    if not EmbyDB.exist_UpdateItem(PrimaryId):
+                    if ((self.RefreshedMovieIds is None or (str(PrimaryId), Item['LibraryId']) not in self.RefreshedMovieIds)
+                            and not EmbyDB.exist_UpdateItem(PrimaryId)):
                         EmbyDB.add_UpdateItem(PrimaryId, 'Movie', Item['LibraryId'])
                     return False
 
@@ -59,7 +61,7 @@ class Movies:
             if len(MultiVersionsFound) > 1 and not VersionUpdates:
                 isMultiVersion = True
                 Item['IsFavorite'] = Item['EmbyFavourite']
-                LastPlayedTicksCompare = 0
+                BestProgress = (-1, -1, -1)
 
                 for MultiVersionFound in MultiVersionsFound:
                     Found, timeInSeconds, playCount, lastPlayed = self.SQLs["video"].get_Progress(MultiVersionFound[1])
@@ -69,15 +71,16 @@ class Movies:
                     else:
                         LastPlayedTicks = 0
 
-                    if Found and LastPlayedTicks > LastPlayedTicksCompare:
-                        LastPlayedTicksCompare = LastPlayedTicks
+                    ProgressRank = (LastPlayedTicks, 1 if timeInSeconds else 0, playCount or 0)
+                    if Found and (LastPlayedTicks > 0 or timeInSeconds or playCount) and ProgressRank > BestProgress:
+                        BestProgress = ProgressRank
                         Item.update({'KodiPlayCount': playCount, 'KodiLastPlayedDate': lastPlayed, 'KodiPlaybackPositionTicks': timeInSeconds})
 
                     if not Item["KodiSetId"]:
                         Item["KodiSetId"] = self.SQLs["video"].get_setId(MultiVersionFound[2])
 
                 for MultiVersionFound in MultiVersionsFound:
-                    self.remove({'KodiFileId': MultiVersionFound[1], 'KodiItemId': MultiVersionFound[2], 'Id': MultiVersionFound[0], 'KodiPathId': MultiVersionFound[3], 'LibraryId': Item['LibraryId']}, False)
+                    self.remove({'KodiFileId': MultiVersionFound[1], 'KodiItemId': MultiVersionFound[2], 'Id': MultiVersionFound[0], 'KodiPathId': MultiVersionFound[3], 'LibraryId': Item['LibraryId']}, False, RebuildingMovie=True)
 
         common.set_RunTimeTicks(Item)
         common.set_streams(Item)
@@ -93,10 +96,8 @@ class Movies:
         common.set_MetaItems(Item, self.SQLs, self.GenreObject, self.Library, "Genre", "GenreItems", "", IncrementalSync, Item["LibraryId"])
         common.set_MetaItems(Item, self.SQLs, self.StudioObject, self.Library, "Studio", "Studios", "", IncrementalSync, Item["LibraryId"])
         common.set_MetaItems(Item, self.SQLs, self.TagObject, self.Library, "Tag", 'TagItems', "", IncrementalSync, Item["LibraryId"])
-        PersonMappings = {}
-        common.set_people(Item, self.SQLs, self.PersonObject, self.Library,
-                          IncrementalSync, PersonMappings)
-        self.SQLs["emby"].add_streamdata(Item['Id'], Item['MediaSources'])
+        common.set_people(Item, self.SQLs, self.PersonObject, self.Library, IncrementalSync)
+        self.SQLs["emby"].add_streamdata(Item['Id'], Item['MediaSources'], Replace=Item['UpdateItem'] or IncrementalSync)
 
         if Item['UpdateItem'] and not isMultiVersion:
             common.set_path_filename(Item, self.Library.ServerData['ServerId'], None)
@@ -107,6 +108,7 @@ class Movies:
                            and not self.SQLs["video"].get_movieversion_fileids(Item['KodiItemId']))
             if RestoreFile:
                 Item['KodiFileId'] = self.SQLs["video"].create_entry_file()
+                common.set_path_filename(Item, self.Library.ServerData['ServerId'], None)
             if PreserveFileState:
                 common.delete_ContentItemMetadata(Item['KodiItemId'], self.SQLs, "movie", False)
             else:
@@ -132,13 +134,15 @@ class Movies:
         common.set_Genre_links(Item['KodiItemId'], self.SQLs, "movie", Item["GenreItems"])
         common.set_Studio_links(Item['KodiItemId'], self.SQLs, "movie", Item["Studios"])
         common.set_Tag_links(Item['KodiItemId'], self.SQLs, "movie", Item["TagItems"])
-        common.set_Actor_links(Item['KodiItemId'], self.SQLs, "movie", Item["CastItems"],
-                               PersonMappings)
-        common.set_Writer_links(Item['KodiItemId'], self.SQLs, "movie", Item["WritersItems"],
-                                PersonMappings)
-        common.set_Director_links(Item['KodiItemId'], self.SQLs, "movie", Item["DirectorsItems"],
-                                  PersonMappings)
-        self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], Item['KodiFileId'], "videoversion")
+        common.set_Actor_links(Item['KodiItemId'], self.SQLs, "movie", Item["CastItems"])
+        common.set_Writer_links(Item['KodiItemId'], self.SQLs, "movie", Item["WritersItems"])
+        common.set_Director_links(Item['KodiItemId'], self.SQLs, "movie", Item["DirectorsItems"])
+        if not VersionUpdates:
+            Artwork = self.SQLs["video"].common_db
+            if Item['UpdateItem']:
+                Artwork.replace_artwork(Item['KodiArtwork'], Item['KodiFileId'], "videoversion")
+            else:
+                Artwork.add_artwork(Item['KodiArtwork'], Item['KodiFileId'], "videoversion")
         Item['KodiUniqueId'] = self.SQLs["video"].add_uniqueids(Item['KodiItemId'], Item['ProviderIds'], "movie", 'tmdb')
         Item['KodiRatingId'] = self.SQLs["video"].add_ratings(Item['KodiItemId'], "movie", "default", Item['CommunityRating'])
 
@@ -147,14 +151,14 @@ class Movies:
 
         if Item['UpdateItem'] and not isMultiVersion:
             self.SQLs["video"].update_movie(Item['KodiItemId'], Item['KodiFileId'], Item['Name'], Item['Overview'], Item['ShortOverview'], Item['Tagline'], Item['KodiRatingId'], Item['Writers'], Item['KodiArtwork']['poster'], Item['KodiUniqueId'], Item['SortName'], Item['KodiRunTimeTicks'], Item['OfficialRating'], Item['Genre'], Item['Directors'], Item['OriginalTitle'], Item['Studio'], None, Item['KodiArtwork']['fanart'].get('fanart', None), Item['ProductionLocations'][0], Item['KodiPremiereDate'], None, Item['KodiFilename'], Item['KodiStackedFilename'], Item['KodiDateCreated'], Item['MediaSources'][0]['Name'], Item['KodiPathId'], Item['KodiPath'], Item['KodiFullPath'], PreserveVersions=PreserveFileState)
-            self.SQLs["emby"].update_reference_movie(Item['Id'], Item['PresentationUniqueKey'], Item['LibraryId'], Item['TmdbId'])
+            self.SQLs["emby"].update_reference_movie(Item['Id'], Item['PresentationUniqueKey'], Item['LibraryId'], Item['TmdbId'], Item['Path'])
             if not VersionUpdates:
                 self.SQLs["video"].fill_resume_bookmark_duration(Item['KodiFileId'], Item['KodiRunTimeTicks'])
         else:
             self.SQLs["video"].add_movie(Item['KodiItemId'], Item['KodiFileId'], Item['Name'], Item['Overview'], Item['ShortOverview'], Item['Tagline'], Item['KodiRatingId'], Item['Writers'], Item['KodiArtwork']['poster'], Item['KodiUniqueId'], Item['SortName'], Item['KodiRunTimeTicks'], Item['OfficialRating'], Item['Genre'], Item['Directors'], Item['OriginalTitle'], Item['Studio'], None, Item['KodiArtwork']['fanart'].get('fanart', None), Item['ProductionLocations'][0], Item['KodiFullPath'], Item['KodiPathId'], Item['KodiPremiereDate'], Item['KodiFilename'], Item['KodiDateCreated'], Item["KodiSetId"], Item['KodiStackedFilename'], Item['MediaSources'][0]['Name'])
             self.SQLs["emby"].add_reference_movie(Item['Id'], Item['LibraryId'], Item['KodiItemId'], Item['KodiFileId'], Item['PresentationUniqueKey'], Item['Path'], Item['KodiPathId'], Item['TmdbId'])
 
-        common.update_boxsets(IncrementalSync, Item['ParentId'], Item['LibraryId'], self.SQLs, self.Library) # Update Boxset
+        common.update_boxsets(IncrementalSync, Item, self.SQLs, self.Library)
         if VersionUpdates:
             self.update_versions(Item, VersionUpdates)
         else:
@@ -162,8 +166,12 @@ class Movies:
 
         # Update userdata
         if isMultiVersion:
+            for EmbyId, _, _, _ in MultiVersionsFound:
+                self.SQLs["emby"].prune_movie_resume_references(EmbyId)
             self.userdata(Item, IncrementalSync, True, RestorePlaystate='KodiPlayCount' in Item)
 
+        if self.RefreshedMovieIds is not None:
+            self.RefreshedMovieIds.add((str(Item['Id']), Item['LibraryId']))
         return not Item['UpdateItem']
 
     def get_version_updates(self, Item, Versions):
@@ -174,6 +182,8 @@ class Movies:
         if MatchByPath and not Item.get('KodiBlurayFiles'):
             return {}
 
+        if any(not Source.get('Path') for Source in Item['MediaSources']):
+            return {}
         CachedSources = self.SQLs["emby"].get_mediasource(Item['Id'])
         if {(Source['Id'], Source['Path']) for Source in Item['MediaSources']} != {(Source['MediaSourceId'], Source['Path']) for Source in CachedSources.values()}:
             return {}
@@ -192,7 +202,7 @@ class Movies:
             SourcePath = Item['Path'] if Source['Type'] == 'Default' else Source['Path']
             EmbyId = Source.get('ItemId')
             if EmbyId is None:
-                Matches = [Id for Id, Reference in References.items() if Reference[5] == SourcePath]
+                Matches = [Id for Id, Reference in References.items() if Reference and Reference[5] == SourcePath]
                 if len(Matches) != 1:
                     return {}
                 EmbyId = Matches[0]
@@ -201,7 +211,7 @@ class Movies:
                 return {}
             Reference = References.get(EmbyId) or self.SQLs['emby'].get_item_by_id(EmbyId, 'Movie')
             LibraryIds = self.SQLs["emby"].get_LibraryIds_by_EmbyId(EmbyId)
-            if Reference[5] != SourcePath or str(Item['LibraryId']) not in {str(Library[0]) for Library in LibraryIds}:
+            if not Reference or Reference[5] != SourcePath or str(Item['LibraryId']) not in {str(Library[0]) for Library in LibraryIds}:
                 return {}
 
             if Source['Type'] == "Default" and EmbyId != str(Item['Id']):
@@ -214,6 +224,7 @@ class Movies:
         return VersionUpdates
 
     def update_versions(self, Item, VersionUpdates):
+        HasPerSourceChapters = any('Chapters' in Source for Source in Item['MediaSources'])
         for Source in Item['MediaSources']:
             EmbyId, KodiFileId, KodiItemId, KodiPathId = VersionUpdates[Source['Id']]
             if Source['Type'] != "Default":
@@ -224,11 +235,18 @@ class Movies:
                 common.update_bluray_path(VersionItem, self.SQLs, 'Movie')
                 KodiPathId = VersionItem['KodiPathId']
                 self.SQLs["video"].update_movie_version(KodiItemId, KodiFileId, KodiPathId, VersionItem['KodiPath'], VersionItem['KodiFilename'], VersionItem['KodiDateCreated'], VersionItem['KodiStackedFilename'], Source['Name'])
-                self.SQLs["emby"].update_reference_movie(EmbyId, Item['PresentationUniqueKey'], Item['LibraryId'], Item['TmdbId'])
+                self.SQLs["emby"].update_reference_movie(EmbyId, Item['PresentationUniqueKey'], Item['LibraryId'], Item['TmdbId'], Source['Path'])
 
-            self.SQLs["video"].common_db.delete_artwork(KodiFileId, "videoversion")
-            self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], KodiFileId, "videoversion")
-            self.SQLs["video"].add_missing_streams(KodiFileId, Source)
+            self.SQLs["video"].common_db.replace_artwork(Item['KodiArtwork'], KodiFileId, "videoversion")
+            if KodiFileId in Item.get('KodiBlurayFiles', ()):
+                # The selected MPLS can have different streams from Emby's disc-level data.
+                self.SQLs["video"].add_missing_streams(KodiFileId, Source)
+            else:
+                Streams = Source['KodiStreams']
+                self.SQLs["video"].add_streams(KodiFileId, Streams['Video'], Streams['Audio'],
+                    Streams['Subtitle'], Source['KodiRunTimeTicks'], Compare=True)
+                if 'Chapters' in Source or (not HasPerSourceChapters and 'Chapters' in Item):
+                    self.SQLs["video"].replace_synced_chapters(KodiFileId, Source['KodiRunTimeTicks'], Source['KodiChapters'])
             if Item.get('PartCount', 1) < 2:
                 self.SQLs["video"].fill_resume_bookmark_duration(KodiFileId, Source['KodiRunTimeTicks'])
 
@@ -287,18 +305,18 @@ class Movies:
 
         return Update
 
-    def remove(self, Item, IncrementalSync):
+    def remove(self, Item, IncrementalSync, *, RebuildingMovie=False):
         if not common.verify_KodiIds(Item, IncrementalSync, True):
             return
 
-        if common.delete_ContentItem(Item['KodiItemId'], Item['KodiFileId'], Item, self.SQLs, "movie", "Movie"):
+        if common.delete_ContentItem(Item['KodiItemId'], Item['KodiFileId'], Item, self.SQLs, "movie", "Movie", RebuildingMovie=RebuildingMovie):
             self.set_favorite(False, Item)
             self.SQLs["video"].delete_movie(Item['KodiItemId'], Item['KodiFileId'])
 
             common.update_multiversion(self.SQLs["emby"], "Movie", Item['Id'], Item['LibraryId'], Item.get('PresentationUniqueKey', ''))
         else:
-            LibrarySyncedName = self.Library.LibrarySyncedNames[Item['LibraryId']]
-            self.SQLs["video"].delete_library_links_tags(Item['KodiItemId'], "movie", LibrarySyncedName)
+            TagId = self.SQLs["emby"].get_KodiId_by_EmbyId_EmbyType(f"{utils.MappingIds['Tag']}00{Item['LibraryId']}", "Tag")
+            self.SQLs["video"].delete_library_links_tags(Item['KodiItemId'], "movie", TagId)
 
 
     def set_favorite(self, IsFavorite, Item):

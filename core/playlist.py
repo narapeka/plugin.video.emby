@@ -67,9 +67,10 @@ class Playlist:
                 PlaylistTag = {"LibraryId": PlaylistItem["LibraryId"], "Type": "Tag", "Id": f"{utils.MappingIds['Tag']}{Item['Id']}", "Name": Item['Name'], "Memo": "playlist", 'ImageTags': Item.get('ImageTags', [])}
                 self.TagObject.change(PlaylistTag, False)
                 self.MusicVideoObject.change(PlaylistItem, IncrementalSync, PlaylistTag)
-                common.set_RunTimeTicks(PlaylistItem)
-                common.set_streams(PlaylistItem)
-                common.set_path_filename(PlaylistItem, self.Library.ServerData['ServerId'], None)
+                if 'KodiFullPath' not in PlaylistItem:
+                    common.set_RunTimeTicks(PlaylistItem)
+                    common.set_streams(PlaylistItem)
+                    common.set_path_filename(PlaylistItem, self.Library.ServerData['ServerId'], None)
                 M3UPlaylist["Video"] += f"#EXTINF:-1,{PlaylistItem['Name']}\n"
                 M3UPlaylist["Video"] += f"{PlaylistItem['KodiFullPath']}\n"
 

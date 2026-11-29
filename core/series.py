@@ -27,11 +27,10 @@ class Series:
 
         common.set_path_filename(Item, self.Library.ServerData['ServerId'], {}, False)
         common.set_RunTimeTicks(Item)
-        PersonMappings = {}
-        common.set_people(Item, self.SQLs, self.PersonObject, self.Library,
-                          IncrementalSync, PersonMappings)
+        common.set_people(Item, self.SQLs, self.PersonObject, self.Library, IncrementalSync)
         common.set_common(Item, self.Library.ServerData['ServerId'], False, IncrementalSync)
-        Item['TagItems'].append({"LibraryId": Item["LibraryId"], "Type": "Tag", "Id": f"{utils.MappingIds['Tag']}00{Item['LibraryId']}", "Name": Item['LibraryName'], "Memo": "library"})
+        LibraryTag = {"LibraryId": Item["LibraryId"], "Type": "Tag", "Id": f"{utils.MappingIds['Tag']}00{Item['LibraryId']}", "Name": Item['LibraryName'], "Memo": "library"}
+        Item['TagItems'].append(LibraryTag)
         common.set_MetaItems(Item, self.SQLs, self.GenreObject, self.Library, "Genre", "GenreItems", "", IncrementalSync, Item["LibraryId"])
         common.set_MetaItems(Item, self.SQLs, self.StudioObject, self.Library, "Studio", "Studios", "", IncrementalSync, Item["LibraryId"])
         common.set_MetaItems(Item, self.SQLs, self.TagObject, self.Library, "Tag", 'TagItems', "", IncrementalSync, Item["LibraryId"])
@@ -43,7 +42,9 @@ class Series:
 
             if StackedKodiId:
                 Item['KodiItemId'] = StackedKodiId
+                Item['ReusedKodiItem'] = True
                 self.SQLs["emby"].add_reference_series(Item['Id'], Item['LibraryId'], Item['KodiItemId'], Item['PresentationUniqueKey'], Item['KodiPathId'])
+                common.set_Tag_links(StackedKodiId, self.SQLs, "tvshow", (LibraryTag,))
                 return False
 
             Item['KodiItemId'] = self.SQLs["video"].create_entry_tvshow()
@@ -61,19 +62,18 @@ class Series:
             self.SQLs["video"].delete_links_tags(Item['KodiItemId'], "tvshow", KodiLibraryTagIds, False)
             self.SQLs["video"].delete_uniqueids(Item['KodiItemId'], "tvshow")
             self.SQLs["video"].delete_ratings(Item['KodiItemId'], "tvshow", All=False)
-            self.SQLs["video"].common_db.delete_artwork(Item['KodiItemId'], "tvshow")
 
         common.set_Genre_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["GenreItems"])
         common.set_Studio_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["Studios"])
         common.set_Tag_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["TagItems"])
-        common.set_Actor_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["CastItems"],
-                               PersonMappings)
-        common.set_Writer_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["WritersItems"],
-                                PersonMappings)
-        common.set_Director_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["DirectorsItems"],
-                                  PersonMappings)
+        common.set_Actor_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["CastItems"])
+        common.set_Writer_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["WritersItems"])
+        common.set_Director_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["DirectorsItems"])
         self.SQLs["video"].add_countries_and_links(Item['ProductionLocations'], Item['KodiItemId'], "tvshow")
-        self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], Item['KodiItemId'], "tvshow")
+        if Item['UpdateItem']:
+            self.SQLs["video"].common_db.replace_artwork(Item['KodiArtwork'], Item['KodiItemId'], "tvshow")
+        else:
+            self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], Item['KodiItemId'], "tvshow")
         Item['KodiUniqueId'] = self.SQLs["video"].add_uniqueids(Item['KodiItemId'], Item['ProviderIds'], "tvshow", 'tmdb')
         Item['KodiRatingId'] = self.SQLs["video"].add_ratings(Item['KodiItemId'], "tvshow", "default", Item['CommunityRating'])
 
@@ -120,8 +120,8 @@ class Series:
                 self.SQLs["emby"].remove_item_by_KodiId(KodiId, EmbyType, Item['LibraryId'])
 
         else:
-            LibrarySyncedName = self.Library.LibrarySyncedNames[Item['LibraryId']]
-            self.SQLs["video"].delete_library_links_tags(Item['KodiItemId'], "tvshow", LibrarySyncedName)
+            TagId = self.SQLs["emby"].get_KodiId_by_EmbyId_EmbyType(f"{utils.MappingIds['Tag']}00{Item['LibraryId']}", "Tag")
+            self.SQLs["video"].delete_library_links_tags(Item['KodiItemId'], "tvshow", TagId)
 
 
     def set_favorite(self, IsFavorite, Item):

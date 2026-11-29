@@ -40,12 +40,10 @@ class MusicArtist:
                         UpdateItem['LibraryId'] = LibraryIds[Index][SubIndex]
 
                         if Index == 0: # music
-                            self.SQLs["music"].common_db.delete_artwork(UpdateKodiItemIdCurrent, "artist")
-                            self.SQLs["music"].common_db.add_artwork(UpdateItem['KodiArtwork'], UpdateKodiItemIdCurrent, "artist")
+                            self.SQLs["music"].common_db.replace_artwork(UpdateItem['KodiArtwork'], UpdateKodiItemIdCurrent, "artist")
                             self.SQLs[KodiDBs[Index]].update_artist(UpdateKodiItemIdCurrent, UpdateItem['Name'], UpdateItem['ProviderIds']['MusicBrainzArtist'], KodiMusicGenre, UpdateItem['Overview'], UpdateItem['KodiArtwork']['thumb'], UpdateItem['KodiLastScraped'], UpdateItem['SortName'], UpdateItem['KodiDateCreated'])
                         else: # video
-                            self.SQLs["video"].common_db.delete_artwork(UpdateKodiItemIdCurrent, "actor")
-                            self.SQLs["video"].common_db.add_artwork(UpdateItem['KodiArtwork'], UpdateKodiItemIdCurrent, "actor")
+                            self.SQLs["video"].common_db.replace_artwork(UpdateItem['KodiArtwork'], UpdateKodiItemIdCurrent, "actor")
                             self.SQLs[KodiDBs[Index]].update_person(UpdateKodiItemIdCurrent, UpdateItem['Name'], UpdateItem['KodiArtwork']['thumb'])
 
                         self.SQLs["emby"].update_reference_musicartist(UpdateItem['Id'], UpdateItem['LibraryId'])

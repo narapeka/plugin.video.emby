@@ -1,3 +1,4 @@
+import select
 import socket
 import ssl
 import threading
@@ -56,6 +57,7 @@ class HTTPCommon:
                     self.HTTPThreadsRunningCondition.notify_all()
 
     def stop(self):
+        self.WebsocketMessageQueue.put("QUIT")
 
         with utils.SafeLock(self.HTTP.Connecting):
             if self.HTTP.Running:
@@ -202,7 +204,7 @@ class HTTPCommon:
                         self.Connection[ConnectionId]["Socket"].connect(Address)
                 except TimeoutError:
                     if ConnectionId not in self.Connection:
-                        return 699
+                        return 601 if Abort and Abort() else 699
 
                     self.Connection[ConnectionId]["Socket"].close()
                     AddrInfoIndex += 1
@@ -227,7 +229,7 @@ class HTTPCommon:
                     return 606
                 except ConnectionRefusedError:
                     if ConnectionId not in self.Connection:
-                        return 699
+                        return 601 if Abort and Abort() else 699
 
                     self.Connection[ConnectionId]["Socket"].close()
                     AddrInfoIndex += 1
@@ -251,7 +253,7 @@ class HTTPCommon:
                     return 607
                 except Exception as error:
                     if ConnectionId not in self.Connection:
-                        return 699
+                        return 601 if Abort and Abort() else 699
 
                     self.Connection[ConnectionId]["Socket"].close()
                     AddrInfoIndex += 1
@@ -308,6 +310,9 @@ class HTTPCommon:
 
                             return 608
                         except TimeoutError:
+                            if ConnectionId not in self.Connection:
+                                return 601 if Abort and Abort() else 699
+
                             self.Connection[ConnectionId]["Socket"].close()
                             AddrInfoIndex += 1
 
@@ -316,6 +321,11 @@ class HTTPCommon:
 
                             AddrInfoIndex = 0
                             RetryCounter += 1
+
+                            if RetryCounter == 1:
+                                StatusCodeSocket = self.socket_addrinfo(ConnectionId, self.Connection[ConnectionId]["Hostname"], True)
+                                if StatusCodeSocket:
+                                    return StatusCodeSocket
 
                             if RetryCounter <= 10:
                                 if utils.sleep(0.1):
@@ -326,6 +336,9 @@ class HTTPCommon:
                             self.socket_del(ConnectionId)
                             return 606
                         except Exception as error:
+                            if ConnectionId not in self.Connection:
+                                return 601 if Abort and Abort() else 699
+
                             self.Connection[ConnectionId]["Socket"].close()
                             AddrInfoIndex += 1
 
@@ -334,6 +347,11 @@ class HTTPCommon:
 
                             AddrInfoIndex = 0
                             RetryCounter += 1
+
+                            if RetryCounter == 1:
+                                StatusCodeSocket = self.socket_addrinfo(ConnectionId, self.Connection[ConnectionId]["Hostname"], True)
+                                if StatusCodeSocket:
+                                    return StatusCodeSocket
 
                             if RetryCounter <= 10:
                                 if utils.sleep(0.1):
@@ -385,13 +403,25 @@ class HTTPCommon:
                 return 601, b""
 
             try:
-                self.Connection[ConnectionId]["Socket"].settimeout(TimeoutSocket)
+                Sock = self.Connection[ConnectionId]["Socket"]
+                Sock.settimeout(TimeoutSocket)
 
                 if Request:
                     while BytesSend < BytesSendTotal:
-                        BytesSend += self.Connection[ConnectionId]["Socket"].send(Request[BytesSend:])
+                        BytesSend += Sock.send(Request[BytesSend:])
                 else:
-                    IncomingData = self.Connection[ConnectionId]["Socket"].recv(1048576)
+                    if isinstance(Sock, socket.socket) and not (getattr(Sock, "pending", None) and Sock.pending()):
+                        Readable, _, _ = select.select([Sock], [], [], TimeoutSocket)
+                        if not Readable:
+                            if not TimeoutLoops:
+                                continue
+                            TimeoutCounter += 1
+                            if TimeoutCounter < TimeoutLoops:
+                                continue
+                            StatusCode = 603
+                            break
+
+                    IncomingData = Sock.recv(65536)
 
                     if not IncomingData or (utils.SystemShutdown and Timeout > 4):
                         StatusCode = 600
@@ -412,9 +442,13 @@ class HTTPCommon:
                 StatusCode = 603
                 break
             except BrokenPipeError:
-                StatusCode = 605
+                StatusCode = 601 if Abort and Abort() else 605
                 break
             except Exception as error:
+                if Abort and Abort():
+                    StatusCode = 601
+                    break
+
                 if str(error).find("timed out") != -1 or str(error).find("timeout") != -1: # workaround when TimeoutError not raised
                     if not TimeoutLoops:
                         continue

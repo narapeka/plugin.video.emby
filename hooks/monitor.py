@@ -149,7 +149,7 @@ def poll_Events(XbmcMonitor):
     IsScanningMusicOld = False
     IsScanningVideoOld = False
 
-    while not XbmcMonitor.waitForAbort(0.5):
+    while not XbmcMonitor.waitForAbort(0.2 if (IsScanningVideoOld or IsScanningMusicOld) else 0.5):
         # Get scan status
         IsScanningMusic = xbmc.getCondVisibility('Library.IsScanningMusic')
         IsScanningVideo = xbmc.getCondVisibility('Library.IsScanningVideo')
@@ -283,6 +283,9 @@ def settingschanged():
         SyncFavoritesPreviousValue = utils.SyncFavorites
         PreviousNodeLimit = utils.maxnodeitems
         PreviousLibraryIndependentProgress = utils.LibraryIndependentProgress
+        PreviousPauseRefreshLibrary = utils.PauseRefreshLibrary
+        PreviousPauseRefreshChapterImages = utils.PauseRefreshChapterImages
+        PreviousPauseTasks = bool(PreviousPauseRefreshLibrary or PreviousPauseRefreshChapterImages)
         utils.InitSettings()
 
         if PreviousLibraryIndependentProgress != utils.LibraryIndependentProgress:
@@ -316,6 +319,18 @@ def settingschanged():
         if PreviousNodeLimit != utils.maxnodeitems:
             for Server in list(utils.EmbyServers.values()):
                 Server.Views.update_nodes()
+
+        CurrentPauseTasks = bool(utils.PauseRefreshLibrary or utils.PauseRefreshChapterImages)
+        PauseTaskDisabled = (
+            (PreviousPauseRefreshLibrary and not utils.PauseRefreshLibrary)
+            or (PreviousPauseRefreshChapterImages and not utils.PauseRefreshChapterImages)
+        )
+        if PreviousPauseTasks != CurrentPauseTasks or PauseTaskDisabled:
+            for Server in list(utils.EmbyServers.values()):
+                if PreviousPauseTasks != CurrentPauseTasks and Server.Online and Server.http.WebSocket.Running:
+                    Server.http.WebSocket.sync_scheduled_tasks(CurrentPauseTasks)
+                if PauseTaskDisabled and hasattr(Server, "Websocket"):
+                    Server.Websocket.clear_disabled_scheduled_tasks()
 
         if QuitKodi:
             xbmc.executebuiltin('Quit')
@@ -353,20 +368,29 @@ def get_digits(Text):
 
     return 0
 
+def _has_default_library_nodes(SourceFolder, DestFolder):
+    SrcDirs, SrcFiles = xbmcvfs.listdir(SourceFolder)
+    DstDirs, DstFiles = xbmcvfs.listdir(DestFolder)
+    return set(SrcDirs).issubset(DstDirs) and set(SrcFiles).issubset(DstFiles)
+
 def setup():
     # Wait for homescreen (Kodi fully loaded)
     Counter = 0
 
-    while not xbmc.getCondVisibility('Window.IsActive(10000)') and Counter < 120: # timeout after 120 Seconds
-        utils.sleep(1)
+    while not xbmc.getCondVisibility('Window.IsActive(10000)') and Counter < 1200: # timeout after 120 Seconds
+        if utils.sleep(0.1):
+            return "stop"
         Counter += 1
 
-    # copy default nodes
-    utils.mkDir("special://profile/library/")
-    utils.mkDir("special://profile/library/video/")
-    utils.mkDir("special://profile/library/music/")
-    utils.copytree("special://xbmc/system/library/video/", "special://profile/library/video/", (), True, False)
-    utils.copytree("special://xbmc/system/library/music/", "special://profile/library/music/", (), True, False)
+    # copy default nodes (skip full tree scan on warm startups once default top-level entries match Kodi's system tree)
+    if (utils.MinimumSetup != utils.MinimumVersion
+            or not _has_default_library_nodes("special://xbmc/system/library/video/", "special://profile/library/video/")
+            or not _has_default_library_nodes("special://xbmc/system/library/music/", "special://profile/library/music/")):
+        utils.mkDir("special://profile/library/")
+        utils.mkDir("special://profile/library/video/")
+        utils.mkDir("special://profile/library/music/")
+        utils.copytree("special://xbmc/system/library/video/", "special://profile/library/video/", (), True, False)
+        utils.copytree("special://xbmc/system/library/music/", "special://profile/library/music/", (), True, False)
 
     if utils.MinimumSetup == "OPENLIBRARY":
         utils.set_settings('MinimumSetup', utils.MinimumVersion)
@@ -462,9 +486,37 @@ def StartUp():
     ShutDown()
 
 def init_widget_refresh():
-    utils.sleep(1)
-    utils.refresh_widgets(True)
-    utils.refresh_widgets(False)
+    VideoBefore = utils.WidgetRefreshCount['video']
+    MusicBefore = utils.WidgetRefreshCount['music']
+    if utils.sleep(1):
+        return
+
+    # Wait briefly for active startup sync to finish before triggering Kodi's UpdateLibrary scan.
+    Servers = []
+    for Attempt in range(100):
+        Servers = list(utils.EmbyServers.values())
+        Busy = any(
+            utils.SyncPause.get(Server.library.ServerStartingId)
+            or utils.SyncPause.get(Server.library.ServerDatabaseInitId)
+            or utils.SyncPause.get(Server.library.ServerStartSyncId)
+            or Server.library.LockKodiStartSync.locked()
+            for Server in Servers
+        )
+        Connecting = Attempt < 20 and any(not Server.Online for Server in Servers)
+        if not Busy and not Connecting:
+            break
+        if utils.sleep(0.1):
+            return
+
+    if utils.WidgetRefreshCount['video'] == VideoBefore:
+        utils.refresh_widgets(True)
+    HasMusic = not Servers or any(
+        "music" in (Row[3] or "").split(",")
+        for Server in Servers
+        for Row in Server.library.LibrarySynced
+    )
+    if HasMusic and utils.WidgetRefreshCount['music'] == MusicBefore:
+        utils.refresh_widgets(False)
 
 def ShutDown():
     global FullShutdown
