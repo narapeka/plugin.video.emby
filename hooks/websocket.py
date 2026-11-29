@@ -1,4 +1,5 @@
 import threading
+from time import monotonic
 import json
 import sqlite3
 import xbmc
@@ -18,7 +19,7 @@ class WebSocket:
         self.RefreshProgressRunning = False
         self.RefreshProgressInit = False
         self.LibraryChangedQueue = queue.Queue()
-        self.ProgressCondition = threading.Condition(threading.Lock())
+        self.ProgressCondition = threading.Condition()
         self.ThreadsRunningCondition = ThreadsRunningCondition
         self.EmbyServerSyncCheckIdleEvent = threading.Event()
         self.RefreshProgressId = f"{self.ServerData['ServerId']}_refresh_progress"
@@ -43,6 +44,12 @@ class WebSocket:
 
                 if IncomingData == "QUIT":
                     break
+
+                if IncomingData in ("DISCONNECTED", "RECONNECTED"):
+                    self.close_EmbyServerBusy()
+                    if IncomingData == "RECONNECTED":
+                        self.LibraryChangedQueue.put((("reconnect", ()),))
+                    continue
 
                 try:
                     IncomingData = json.loads(IncomingData)
@@ -147,121 +154,33 @@ class WebSocket:
                         elif IncomingData['Data']['Name'] == 'VolumeDown':
                             xbmc.executebuiltin('Action(VolumeDown)')
                     elif IncomingData['MessageType'] == 'ScheduledTasksInfo':
-                        for Task in IncomingData['Data']:
-                            KeyId = Task.get("Key", "")
-                            Key = KeyId.lower()
-                            if Key.startswith("refreshlibrary"):
-                                if not utils.PauseRefreshLibrary:
-                                    continue
-                            elif Key.startswith("refreshchapterimages"):
-                                if not utils.PauseRefreshChapterImages:
-                                    continue
-                            else:
-                                continue
-
-                            if Task["State"] == "Running":
-
-                                if Task["Name"] not in self.Tasks:
-                                    self.Tasks[Task["Name"]] = True
-
-                                    with utils.SafeLock(self.ProgressCondition):
-                                        self.ProgressCondition.notify_all()
-
-                                    if utils.busyMsg:
-                                        utils.create_ProgressBar(f"{self.RefreshTaskId}_{Task['Name']}", utils.Translate(33199), utils.Translate(33411))
-
-                                    self.EmbyServerSyncCheckIdleEvent.set()
-
-                                if utils.busyMsg:
-                                    if 'CurrentProgressPercentage' in Task:
-                                        Progress = float(Task['CurrentProgressPercentage'])
-                                    else:
-                                        Progress = 0
-
-                                    utils.update_ProgressBar(f"{self.RefreshTaskId}_{Task['Name']}", Progress, utils.Translate(33199), f"{utils.Translate(33411)}: {Task['Name']}")
-                            else:
-                                if Task["Name"] in self.Tasks:
-                                    if self.Tasks[Task["Name"]]:
-                                        self.Tasks[Task["Name"]] = False
-
-                                        with utils.SafeLock(self.ProgressCondition):
-                                            self.ProgressCondition.notify_all()
-
-                                        utils.close_ProgressBar(f"{self.RefreshTaskId}_{Task['Name']}")
+                        self.update_scheduled_tasks(IncomingData['Data'])
                     elif IncomingData['MessageType'] == 'RefreshProgress':
                         if not utils.PauseRefreshLibrary:
                             continue
 
-                        self.RefreshProgressRunning = True
-
                         with utils.SafeLock(self.ProgressCondition):
+                            self.RefreshProgressRunning = True
+                            if not self.RefreshProgressInit:
+                                self.RefreshProgressInit = True
+                                if utils.busyMsg:
+                                    utils.create_ProgressBar(self.RefreshProgressId, utils.Translate(33199), utils.Translate(33411))
+                                self.EmbyServerSyncCheckIdleEvent.set()
                             self.ProgressCondition.notify_all()
-
-                        if not self.RefreshProgressInit:
-                            self.RefreshProgressInit = True
-
-                            if utils.busyMsg:
-                                utils.create_ProgressBar(self.RefreshProgressId, utils.Translate(33199), utils.Translate(33411))
-
-                            self.EmbyServerSyncCheckIdleEvent.set()
 
                         if utils.busyMsg:
                             utils.update_ProgressBar(self.RefreshProgressId, float(IncomingData['Data']['Progress']), utils.Translate(33199), utils.Translate(33414))
                     elif IncomingData['MessageType'] == 'UserDataChanged':
-                        UpdateData = ()
-                        RemoveSkippedItems = ()
-
                         if IncomingData['Data']['UserId'] != self.ServerData['UserId']:
                             continue
 
                         ItemsUserData = IncomingData['Data']['UserDataList']
-
-                        # Update cache
                         for ItemData in ItemsUserData:
-                            cache.update_userdata_Emby(ItemData.get("ItemId", None), self.ServerData['ServerId'], ItemData.get("PlaybackPositionTicks", None), ItemData.get("PlayCount", None), ItemData.get("IsFavorite", None), ItemData.get("Played", None), ItemData.get("LastPlayedDate", None), ItemData.get("PlayedPercentage", None)) # {'PlayedPercentage': 53.10315618015892, 'PlaybackPositionTicks': 13966544280, 'PlayCount': 2, 'IsFavorite': False, 'LastPlayedDate': '2026-09-28T18:47:57.0000000Z', 'Played': False, 'ItemId': '7956217'}
+                            cache.update_userdata_Emby(ItemData.get("ItemId"), self.ServerData['ServerId'],
+                                ItemData.get("PlaybackPositionTicks"), ItemData.get("PlayCount"), ItemData.get("IsFavorite"),
+                                ItemData.get("Played"), ItemData.get("LastPlayedDate"), ItemData.get("PlayedPercentage"))
 
-
-                        embydb = dbio.DBOpenRO(self.ServerData['ServerId'], "UserDataChanged")
-                        ItemSkipUpdateUniqueIds = set()
-                        ItemSkipUpdateEmbyPresentationKeys = ()
-                        ItemSkipUpdateAlbumIds = ()
-                        ItemSkipUpdateAlbumSongIds = ()
-
-                        # Create unique array
-                        for ItemSkipId in utils.ItemSkipUpdate:
-                            if not ItemSkipId.startswith("KODI"):
-                                ItemSkipUpdateUniqueIds.add(ItemSkipId)
-
-                        for ItemSkipUpdateUniqueId in ItemSkipUpdateUniqueIds:
-                            Data = embydb.get_embypresentationkey_by_id_embytype(ItemSkipUpdateUniqueId, ("Episode",)).split("_")[0]
-
-                            if Data:
-                                ItemSkipUpdateEmbyPresentationKeys += (Data,)
-                            else:
-                                AlbumId = embydb.get_albumid_by_id(ItemSkipUpdateUniqueId)
-
-                                if AlbumId:
-                                    ItemSkipUpdateAlbumIds += (AlbumId,)
-                                    ItemSkipUpdateAlbumSongIds += embydb.get_id_by_albumid(AlbumId)
-
-                        for ItemData in ItemsUserData:
-                            ItemId = ItemData['ItemId']
-                            if ItemId in utils.ItemSkipUpdate:
-                                RemoveSkippedItems += (ItemId,)
-                                continue
-
-                            if ItemId in ItemSkipUpdateAlbumIds or ItemId in ItemSkipUpdateAlbumSongIds:
-                                continue
-
-                            EpisodeEmbyPresentationKey = embydb.get_embypresentationkey_by_id_embytype(ItemId, ("Season", "Series")).split("_")[0]
-                            if EpisodeEmbyPresentationKey not in ItemSkipUpdateEmbyPresentationKeys:
-                                UpdateData += ((ItemId, None, ItemData.get("PlaybackPositionTicks", None), ItemData.get("PlayCount", None), ItemData.get("IsFavorite", None), ItemData.get("Played", None), ItemData.get("LastPlayedDate", None), ItemData.get("PlayedPercentage", None), ItemData.get("UnplayedItemCount", None), ItemData.get("RunTimeTicks")),)
-
-                        dbio.DBCloseRO(self.ServerData['ServerId'], "UserDataChanged")
-
-                        for RemoveSkippedItem in RemoveSkippedItems:
-                            utils.ItemSkipUpdate.remove(RemoveSkippedItem)
-
+                        UpdateData = self.get_userdata_updates(ItemsUserData)
                         if UpdateData:
                             self.LibraryChangedQueue.put((("userdata", UpdateData),))
                     elif IncomingData['MessageType'] == 'LibraryChanged':
@@ -346,6 +265,86 @@ class WebSocket:
             self.EmbyServerSyncCheckIdleEvent.set()
 
 
+    @staticmethod
+    def _is_paused_task(Task):
+        Key = (Task.get("Key") or "").lower()
+        return (Task.get("State") == "Running"
+                and ((utils.PauseRefreshLibrary and Key.startswith("refreshlibrary"))
+                     or (utils.PauseRefreshChapterImages and Key.startswith("refreshchapterimages"))))
+
+    def clear_disabled_scheduled_tasks(self):
+        with utils.SafeLock(self.ProgressCondition):
+            Disabled = [Name for Name, Task in self.Tasks.items() if not self._is_paused_task(Task)]
+            for Name in Disabled:
+                utils.close_ProgressBar(f"{self.RefreshTaskId}_{Name}")
+                del self.Tasks[Name]
+            if Disabled:
+                self.ProgressCondition.notify_all()
+
+    def update_scheduled_tasks(self, Tasks):
+        with utils.SafeLock(self.ProgressCondition):
+            RunningTasks = {}
+            for Task in Tasks:
+                if self._is_paused_task(Task):
+                    RunningTasks[Task["Name"]] = Task
+
+            for Name in self.Tasks.keys() - RunningTasks.keys():
+                utils.close_ProgressBar(f"{self.RefreshTaskId}_{Name}")
+            if utils.busyMsg:
+                for Name in RunningTasks.keys() - self.Tasks.keys():
+                    utils.create_ProgressBar(f"{self.RefreshTaskId}_{Name}", utils.Translate(33199), utils.Translate(33411))
+            self.Tasks = RunningTasks
+            if RunningTasks:
+                self.EmbyServerSyncCheckIdleEvent.set()
+            self.ProgressCondition.notify_all()
+            ProgressTasks = list(RunningTasks.items()) if utils.busyMsg else ()
+
+        for Name, Task in ProgressTasks:
+            Progress = float(Task.get("CurrentProgressPercentage") or 0)
+            utils.update_ProgressBar(f"{self.RefreshTaskId}_{Name}", Progress,
+                utils.Translate(33199), f"{utils.Translate(33411)}: {Name}")
+
+    def get_userdata_updates(self, Items):
+        SkipIds = {ItemId for ItemId in utils.ItemSkipUpdate if not ItemId.startswith("KODI")}
+        RelatedItems = set()
+        SeriesKeys = set()
+        Updates = []
+
+        if SkipIds:
+            ServerId = self.ServerData['ServerId']
+            EmbyDB = dbio.DBOpenRO(ServerId, "UserDataChanged")
+            try:
+                for SkipId in SkipIds:
+                    SeriesKey = (EmbyDB.get_embypresentationkey_by_id_embytype(SkipId, ("Episode",)) or "").partition("_")[0]
+                    if SeriesKey:
+                        SeriesKeys.add(SeriesKey)
+                    else:
+                        AlbumId = EmbyDB.get_albumid_by_id(SkipId)
+                        if AlbumId:
+                            RelatedItems.add(AlbumId)
+                            RelatedItems.update(EmbyDB.get_id_by_albumid(AlbumId))
+
+                if SeriesKeys:
+                    for Item in Items:
+                        Key = (EmbyDB.get_embypresentationkey_by_id_embytype(Item['ItemId'], ("Season", "Series")) or "").partition("_")[0]
+                        if Key in SeriesKeys:
+                            RelatedItems.add(Item['ItemId'])
+            finally:
+                dbio.DBCloseRO(ServerId, "UserDataChanged")
+
+        for Item in Items:
+            ItemId = Item['ItemId']
+            if ItemId in SkipIds:
+                try:
+                    utils.ItemSkipUpdate.remove(ItemId)
+                except ValueError:
+                    pass
+            elif ItemId not in RelatedItems:
+                Updates.append((ItemId, None, Item.get("PlaybackPositionTicks"), Item.get("PlayCount"),
+                    Item.get("IsFavorite"), Item.get("Played"), Item.get("LastPlayedDate"),
+                    Item.get("PlayedPercentage"), Item.get("UnplayedItemCount"), Item.get("RunTimeTicks")))
+        return Updates
+
     def EmbyServerSyncCheck(self):
 
         while True:
@@ -353,24 +352,19 @@ class WebSocket:
                 if self.EmbyServerSyncCheckIdleEvent.wait(timeout=0.1) or not self.WebsocketRunning[0] or utils.SystemShutdown:
                     break
 
-            utils.update_SyncPause(self.library.ServerBusyId, True)
-
             with utils.SafeLock(self.ProgressCondition):
-                Compare = [False] * len(self.Tasks)
-
-                while self.WebsocketRunning[0] and not utils.SystemShutdown and (self.RefreshProgressRunning or Compare != list(self.Tasks.values())):
-                    self.RefreshProgressRunning = False
-                    Wait = 40
-
-                    while Wait > 0:
-                        if self.ProgressCondition.wait(timeout=0.1) or utils.SystemShutdown:
+                if self.EmbyServerSyncCheckIdleEvent.is_set():
+                    utils.update_SyncPause(self.library.ServerBusyId, True)
+                    QuietUntil = 0
+                    while self.WebsocketRunning[0] and not utils.SystemShutdown:
+                        if self.RefreshProgressRunning:
+                            self.RefreshProgressRunning = False
+                            QuietUntil = monotonic() + 4
+                        Wait = 1 if self.Tasks else QuietUntil - monotonic()
+                        if Wait <= 0:
                             break
-
-                        Wait -= 1
-
-                    Compare = list(self.Tasks.values())
-
-            self.close_EmbyServerBusy()
+                        self.ProgressCondition.wait(timeout=Wait)
+                    self.close_EmbyServerBusy()
 
             if self.WebsocketRunning[0] and not utils.SystemShutdown:
                 utils.unset_SyncLock()
@@ -380,21 +374,18 @@ class WebSocket:
                 return
 
     def close_EmbyServerBusy(self):
-        if utils.busyMsg:
-            utils.close_ProgressBar(self.RefreshProgressId)
-
-            for TaskName, TaskActive in list(self.Tasks.items()):
-                if TaskActive:
+        with utils.SafeLock(self.ProgressCondition):
+            if utils.busyMsg:
+                utils.close_ProgressBar(self.RefreshProgressId)
+                for TaskName in self.Tasks:
                     utils.close_ProgressBar(f"{self.RefreshTaskId}_{TaskName}")
 
-        self.Tasks = {}
-        self.RefreshProgressInit = False
-        self.EmbyServerSyncCheckIdleEvent.clear()
-
-        with utils.SafeLock(self.ProgressCondition):
+            self.Tasks.clear()
+            self.RefreshProgressRunning = False
+            self.RefreshProgressInit = False
+            self.EmbyServerSyncCheckIdleEvent.clear()
+            utils.update_SyncPause(self.library.ServerBusyId, False)
             self.ProgressCondition.notify_all()
-
-        utils.update_SyncPause(self.library.ServerBusyId, False)
 
 
     def LibraryChanged(self):
@@ -406,6 +397,14 @@ class WebSocket:
                 break
 
             Event, Items = IncomingData
+            if Event == "reconnect":
+                if self.WebsocketRunning[0] and not utils.SystemShutdown:
+                    try:
+                        self.library.KodiStartSync(False)
+                    except Exception as Error:
+                        xbmc.log(f"EMBY.hooks.websocket: Reconnect sync failed: {type(Error).__name__}", xbmc.LOGERROR)
+                continue
+
             for Attempt in range(2):
                 try:
                     if Event == "remove":

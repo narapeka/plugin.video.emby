@@ -73,10 +73,12 @@ def DBOpenRO(DBID, TaskId, Timeout=999999):
 def DBCloseRO(DBID, TaskId):
     DBIDThreadID = f"{DBID}{TaskId}{threading.get_ident()}"
 
-    if DBIDThreadID in DBConnectionsRO:
-        DBConnectionsRO[DBIDThreadID][1].close()
-        DBConnectionsRO[DBIDThreadID][0].close()
-        DBConnectionsRO[DBIDThreadID] = [None, None]
+    State = DBConnectionsRO.pop(DBIDThreadID, None)
+    if State:
+        try:
+            State[1].close()
+        finally:
+            State[0].close()
     else:
         xbmc.log(f"EMBY.database.dbio: DBIDThreadID not found {DBIDThreadID}", xbmc.LOGERROR)
 
@@ -104,6 +106,7 @@ def DBOpenRW(Databases, TaskId, SQLs, *, AllowDuringShutdown=False):
                         State[0] = sqlite3.connect(utils.DatabaseFiles[DBID], timeout=0.1, check_same_thread=False)
                         State[1] = State[0].cursor()
                         State[0].execute("PRAGMA temp_store=MEMORY")
+                        State[0].execute("PRAGMA cache_size=-16384")
                         State[0].execute("PRAGMA journal_mode=WAL")
                         State[0].execute("PRAGMA synchronous=NORMAL")
                         State[0].execute("PRAGMA secure_delete=OFF")
@@ -148,8 +151,17 @@ def DBCloseRW(Databases, TaskId, SQLs, Commit=True):
             try:
                 if Connection:
                     if Commit and Error is None:
+                        if DBID == 'video':
+                            VideoDB = SQLs.get('video')
+                            if VideoDB is not None and hasattr(type(VideoDB), "restore_native_indexes"):
+                                VideoDB.restore_native_indexes()
                         Connection.commit()
                         Committed = True
+                        if DBID in ('video', 'music'):
+                            Artwork = SQLs[DBID].common_db
+                            if Artwork.PendingArtworkDelete:
+                                with utils.SafeLock(utils.ArtworkDeleteLock):
+                                    utils.ArtworkDelete.update(Artwork.PendingArtworkDelete)
                         if getattr(Database, "PendingPlaylistDeletes", None):
                             try:
                                 Database.delete_pending_playlist_files()

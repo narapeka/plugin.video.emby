@@ -887,3 +887,31 @@ msgstr ""
 msgctxt "#33921"
 msgid "Emby add-on setup is complete.\nRestart Kodi to connect to your server."
 msgstr ""
+
+msgctxt "#33922"
+msgid "Rebuilding indexes"
+msgstr ""
+
+msgctxt "#33923"
+msgid "Updating query statistics"
+msgstr ""
+
+msgctxt "#33924"
+msgid "Saving database"
+msgstr ""
+
+msgctxt "#33925"
+msgid "Library sync complete"
+msgstr ""
+
+msgctxt "#33926"
+msgid "Kodi video database"
+msgstr ""
+
+msgctxt "#33927"
+msgid "Kodi music database"
+msgstr ""
+
+msgctxt "#33928"
+msgid "Emby database"
+msgstr ""

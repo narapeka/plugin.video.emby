@@ -1,11 +1,13 @@
 import threading
 import json
+import marshal
 import sqlite3
 from contextlib import ExitStack, closing
+from functools import partial
 from collections import Counter
 import xbmc
 from core import movies, videos, musicvideo, folder, boxsets, genre, musicgenre, musicartist, musicalbum, audio, tag, person, studio, playlist, series, season, episode, common
-from helper import utils, cache, artworkcache, copy, xmls
+from helper import utils, cache, copy, xmls
 from hooks import favorites
 from . import dbio, emby_db
 from emby.api import ItemQueryError
@@ -83,13 +85,11 @@ class Library:
         else:
             utils.update_ProgressBar(WorkerId, Value, Header, Message)
 
-    def close_Worker(self, WorkerId, RefreshVideo, RefreshAudio, SQLs):
+    def close_Worker(self, WorkerId, RefreshVideo, RefreshAudio, SQLs, *, ShowCompletion=False):
         self.close_EmbyDBRW(WorkerId, SQLs)
-        common.CachedItemsMissing = {}
+        if ShowCompletion:
+            self.update_worker_progress(WorkerId, 100, utils.Translate(33925), "")
         utils.close_ProgressBar(WorkerId)
-
-        if RefreshVideo or RefreshAudio:
-            artworkcache.delete_artworkcache()
 
         if RefreshVideo:
             utils.refresh_widgets(True)
@@ -138,11 +138,11 @@ class Library:
             self.API.update_Progress(WorkerId, -1)
             utils.close_ProgressBar(WorkerId)
 
-    def restore_indexes(self):
+    def restore_indexes(self, Databases):
         SQLs = {}
         try:
             SQLs = self.open_EmbyDBRW(self.LibraryAddId, False)
-            for Database in ("video", "music", "texture"):
+            for Database in Databases:
                 dbio.DBOpenRW(Database, self.LibraryAddId, SQLs)
                 SQLs[Database].add_Index()
                 dbio.DBCloseRW(Database, self.LibraryAddId, SQLs)
@@ -155,6 +155,29 @@ class Library:
         finally:
             self.abort_Worker(self.LibraryAddId, SQLs)
 
+    def rebuild_bulk_indexes(self, Database, Name, Position, DatabaseCount):
+        def show_stage(Stage, TextId):
+            Progress = 95 + (Position * 3 + Stage) * 4 // (DatabaseCount * 3 - 1)
+            self.update_worker_progress(self.LibraryAddId, Progress, utils.Translate(TextId), Name)
+
+        def analyze(Cursor):
+            show_stage(1, 33923)
+            PreviousLimit = Cursor.execute("PRAGMA analysis_limit").fetchone()
+            Cursor.execute("PRAGMA analysis_limit=1000")
+            try:
+                Cursor.execute("ANALYZE")
+            finally:
+                if PreviousLimit is not None:
+                    Cursor.execute(f"PRAGMA analysis_limit={PreviousLimit[0]}")
+            show_stage(2, 33924)
+
+        show_stage(0, 33922)
+        Database._AnalyzeBulkIndexes = analyze
+        try:
+            Database.add_Index()
+        finally:
+            del Database._AnalyzeBulkIndexes
+
     def write_EmbyDB(self, WorkerId, Write):
         SQLs = self.open_EmbyDBRW(WorkerId, True)
         try:
@@ -164,9 +187,9 @@ class Library:
             raise
         self.close_EmbyDBRW(WorkerId, SQLs)
 
-    def set_syncdate(self, TimestampUTC):
+    def set_syncdate(self, TimestampUTC, DeletionSyncDate=None):
         def save(EmbyDB):
-            EmbyDB.update_LastIncrementalSync(TimestampUTC)
+            EmbyDB.update_LastIncrementalSync(DeletionSyncDate or TimestampUTC)
             EmbyDB.update_LastIncrementalSyncStart(TimestampUTC)
 
         self.write_EmbyDB("set_syncdate", save)
@@ -211,11 +234,14 @@ class Library:
         try:
             # Load essential data and prefetching Media tags
             SQLs = self.open_EmbyDBRW("load_settings", True)
+            HasPendingRetirements = False
 
             if SQLs["emby"].init_EmbyDB():
                 self.migrate_movie_tmdb_ids(SQLs["emby"])
                 if not utils.MovieResumeOwnerEnabled:
                     SQLs["emby"].clear_movie_resume_owners()
+                elif hasattr(SQLs["emby"], "get_movie_resume_retirements"):
+                    HasPendingRetirements = bool(SQLs["emby"].get_movie_resume_retirements(self.ServerData['UserId']))
                 self.load_LibrarySynced(SQLs)
             else:
                 utils.set_settings('MinimumSetup', "INVALID DATABASE")
@@ -238,10 +264,11 @@ class Library:
             dbio.DBOpenRW("texture", "load_settings", SQLs)
             SQLs["texture"].add_Index()
             dbio.DBCloseRW("texture", "load_settings", SQLs)
-            try:
-                self.finish_movie_resume_retirements()
-            except sqlite3.Error as Error:
-                xbmc.log(f"EMBY.database.library: Movie resume retirement remains pending: {type(Error).__name__}", xbmc.LOGWARNING)
+            if HasPendingRetirements:
+                try:
+                    self.finish_movie_resume_retirements()
+                except sqlite3.Error as Error:
+                    xbmc.log(f"EMBY.database.library: Movie resume retirement remains pending: {type(Error).__name__}", xbmc.LOGWARNING)
             self.SettingsLoaded = True
         finally:
             try:
@@ -394,28 +421,69 @@ class Library:
         if Refresh:
             utils.refresh_widgets(True)
 
-    def get_startup_changes(self, LastSyncTime, LastSyncTimeStart):
+    STARTUP_BATCHABLE_VIDEO_TYPES = ("Movie", "Video", "Series", "Season", "Episode", "MusicVideo")
+    STARTUP_METADATA_ONLY_TYPES = ("Folder", "Person", "Genre", "Tag", "Studio", "MusicGenre")
+
+    def get_startup_changes(self, LastContentSync):
         Queries = []
         Libraries = []
+        DeferredQueries = []
+        DeferredLibraries = []
+        VideoBatches = {}
 
         for LibraryId, LibraryName, MediaType, _ in tuple(self.LibrarySynced):
             if LibraryId not in self.Views.ViewItems and MediaType != "Person":
                 continue
 
-            if MediaType == "Folder":
-                Params = {'MinDateLastSaved': LastSyncTimeStart or LastSyncTime}
-            else:
-                # Older versions let realtime events move LastSyncTime ahead of a completed scan.
-                Params = {'MinDateLastSavedForUser': LastSyncTimeStart or LastSyncTime, 'Fields': "UserDataLastPlayedDate"}
+            if MediaType in self.STARTUP_BATCHABLE_VIDEO_TYPES and str(LibraryId) != "999999999":
+                Batch = VideoBatches.get(LibraryId)
+                if Batch is None:
+                    Batch = [LibraryName, []]
+                    VideoBatches[LibraryId] = Batch
+                    Libraries.append((LibraryId, LibraryName, Batch[1]))
+                    Queries.append(None)  # Filled once all batchable types for this library are collected.
+                Batch[1].append(MediaType)
+                continue
 
-            Libraries.append((LibraryId, LibraryName, MediaType))
-            Queries.append((LibraryId, MediaType, Params))
+            if MediaType in self.STARTUP_METADATA_ONLY_TYPES:
+                Params = {'MinDateLastSaved': LastContentSync, 'EnableUserData': False}
+            else:
+                Params = {'MinDateLastSavedForUser': LastContentSync, 'Fields': "UserDataLastPlayedDate"}
+
+            if MediaType == "Person" and str(LibraryId) == "999999999":
+                # Run the global Person scan last so it cannot head-of-line stall library queries.
+                DeferredLibraries.append((LibraryId, LibraryName, (MediaType,)))
+                DeferredQueries.append((LibraryId, MediaType, Params))
+            else:
+                Libraries.append((LibraryId, LibraryName, (MediaType,)))
+                Queries.append((LibraryId, MediaType, Params))
+
+        for Index, Query in enumerate(Queries):
+            if Query is None:
+                LibraryId, _, BatchTypes = Libraries[Index]
+                Queries[Index] = (
+                    LibraryId,
+                    ",".join(BatchTypes),
+                    {'MinDateLastSavedForUser': LastContentSync, 'Fields': "UserDataLastPlayedDate"},
+                )
+
+        Libraries.extend(DeferredLibraries)
+        Queries.extend(DeferredQueries)
 
         with closing(self.API.get_Changes(Queries)) as Changes:
-            for Library, (_, Items) in zip(Libraries, Changes):
-                yield (*Library, Items)
+            for (LibraryId, LibraryName, MediaTypes), (_, Items) in zip(Libraries, Changes):
+                if len(MediaTypes) == 1:
+                    yield (LibraryId, LibraryName, MediaTypes[0], Items)
+                else:
+                    ByType = {MediaType: [] for MediaType in MediaTypes}
+                    for Item in Items:
+                        Bucket = ByType.get(Item['Type'])
+                        if Bucket is not None:
+                            Bucket.append(Item)
+                    for MediaType in MediaTypes:
+                        yield (LibraryId, LibraryName, MediaType, ByType[MediaType])
 
-    def get_startup_userdata_only(self, Candidates):
+    def get_startup_userdata_only(self, Candidates, DeletionSyncComplete=True):
         if not Candidates:
             return set()
 
@@ -437,20 +505,35 @@ class Library:
                 if (KodiItemId and KodiFileId
                         and (str(LibraryId),) in EmbyDB.get_LibraryIds_by_EmbyId(EmbyId)
                         and VideoDB.can_update_startup_userdata(
-                            EmbyType, KodiItemId, KodiFileId, HasResume, HasRuntime)):
+                            EmbyType, KodiItemId, KodiFileId, HasResume, HasRuntime, DeletionSyncComplete)):
                     UserDataOnly.add((EmbyId, EmbyType, LibraryId))
 
         return UserDataOnly
 
-    def queue_startup_changes(self, LastSyncTime, LastSyncTimeStart):
+    def queue_startup_removals(self, LastDeletionSync, Abort=None):
+        try:
+            if Abort is not None and getattr(self.API.get_sync_queue, "__func__", None) is type(self.API).get_sync_queue:
+                Result = self.API.get_sync_queue(LastDeletionSync, Abort=Abort)
+            else:
+                Result = self.API.get_sync_queue(LastDeletionSync)
+        except ItemQueryError as Error:
+            if Abort and Abort():
+                return False
+            xbmc.log(f"EMBY.database.library: Startup delete sync deferred: {Error}", xbmc.LOGWARNING)
+            return False
+
+        if Abort and Abort():
+            return False
+        if Result.get('ItemsRemoved'):
+            self.removed(Result['ItemsRemoved'], False, False)
+        return True
+
+    def queue_startup_changes(self, LastContentSync, DeletionSyncComplete=True, *, WaitRemovals=None):
         UpdateItems = []
         UserDataItems = []
         Candidates = {}
-        Result = self.API.get_sync_queue(LastSyncTimeStart)
-        if Result.get('ItemsRemoved'):
-            self.removed(Result['ItemsRemoved'], False, False)
 
-        with closing(self.get_startup_changes(LastSyncTime, LastSyncTimeStart)) as Changes:
+        with closing(self.get_startup_changes(LastContentSync)) as Changes:
             for Index, (LibraryId, _, EmbyType, Items) in enumerate(Changes, 1):
                 if utils.SystemShutdown:
                     return False
@@ -483,7 +566,9 @@ class Library:
                             Candidates[Row] = (bool(Position), bool(self.get_userdata_runtime(
                                 Position, UserData.get("PlayedPercentage"), Item.get('RunTimeTicks'))))
 
-        UserDataOnly = self.get_startup_userdata_only(Candidates)
+        if WaitRemovals is not None:
+            DeletionSyncComplete = WaitRemovals()
+        UserDataOnly = self.get_startup_userdata_only(Candidates, DeletionSyncComplete)
         Details = [Row for Row in dict.fromkeys(UpdateItems) if Row not in UserDataOnly]
         UserDataItems = list(dict.fromkeys(UserDataItems))
         self.updated(Details, False, False)
@@ -491,7 +576,9 @@ class Library:
         return True
 
     def KodiStartSync(self, Firstrun):  # Threaded by caller -> emby.py
-        with utils.SafeLock(self.LockKodiStartSync):
+        with ExitStack() as Startup:
+            Startup.callback(utils.unset_SyncLock)
+            Startup.enter_context(utils.SafeLock(self.LockKodiStartSync))
             if not utils.startsyncenabled or utils.SystemShutdown:
                 return
 
@@ -518,19 +605,19 @@ class Library:
                     self.FirstSyncPending = True
 
             embydb = dbio.DBOpenRO(self.ServerData['ServerId'], self.KodiStartSyncId)
-            LastSyncTime = embydb.get_LastIncrementalSync()
-            LastSyncTimeStart = embydb.get_LastIncrementalSyncStart()
-
-            if not LastSyncTimeStart:
-                LastSyncTimeStart = LastSyncTime
-
+            LastDeletionSync = embydb.get_LastIncrementalSync()
+            LastContentSync = embydb.get_LastIncrementalSyncStart() or LastDeletionSync
             dbio.DBCloseRO(self.ServerData['ServerId'], self.KodiStartSyncId)
 
             if utils.SystemShutdown:
                 return
 
+            DeletionSyncComplete = True
+
             try:
-                if LastSyncTimeStart:
+                if LastContentSync:
+                    # Older releases could advance LastIncrementalSync past the startup scan.
+                    LastDeletionSync = min(LastDeletionSync or LastContentSync, LastContentSync)
                     self.StartupProgressThread = threading.get_ident()
                     self.StartupProgressValue = 50
                     self.StartupProgressRanges = {
@@ -538,12 +625,40 @@ class Library:
                         self.LibraryRemoveId: (95, 97), self.LibraryAddId: (97, 99),
                     }
                     utils.create_ProgressBar(self.KodiStartSyncId, utils.Translate(33199),
-                                             utils.Translate(33445))
+                                             utils.Translate(33445), Delay=0.5)
                     utils.update_SyncPause(self.ServerStartSyncId, True)
-                    xbmc.log(f"EMBY.database.library: Startup sync checkpoints: {LastSyncTime} / {LastSyncTimeStart}", xbmc.LOGDEBUG)
+                    xbmc.log(f"EMBY.database.library: Startup sync checkpoints: content={LastContentSync} / deletion={LastDeletionSync}", xbmc.LOGDEBUG)
                     try:
-                        if not self.queue_startup_changes(LastSyncTime, LastSyncTimeStart):
-                            return
+                        if getattr(self.queue_startup_changes, "__func__", None) is type(self).queue_startup_changes:
+                            CancelRemovals = threading.Event()
+                            RemovalResult = [False, None]
+                            def run_removals():
+                                try:
+                                    if getattr(self.queue_startup_removals, "__func__", None) is type(self).queue_startup_removals:
+                                        RemovalResult[0] = self.queue_startup_removals(LastDeletionSync, Abort=CancelRemovals.is_set)
+                                    else:
+                                        RemovalResult[0] = self.queue_startup_removals(LastDeletionSync)
+                                except Exception as RemovalError:
+                                    RemovalResult[1] = RemovalError
+
+                            RemovalThread = threading.Thread(target=run_removals, name="EmbyStartupRemovals", daemon=True)
+                            RemovalThread.start()
+                            def wait_removals():
+                                RemovalThread.join()
+                                if RemovalResult[1] is not None:
+                                    raise RemovalResult[1]
+                                return RemovalResult[0]
+                            try:
+                                if not self.queue_startup_changes(LastContentSync, True, WaitRemovals=wait_removals):
+                                    return
+                                DeletionSyncComplete = RemovalResult[0]
+                            finally:
+                                CancelRemovals.set()
+                                RemovalThread.join()
+                        else:
+                            DeletionSyncComplete = self.queue_startup_removals(LastDeletionSync)
+                            if not self.queue_startup_changes(LastContentSync, DeletionSyncComplete):
+                                return
                     except Exception as Error:
                         xbmc.log(f"EMBY.database.library: Startup change discovery failed; checkpoint retained: {Error}", xbmc.LOGERROR)
                         return
@@ -556,10 +671,13 @@ class Library:
                 if utils.SystemShutdown or self.RunJobs(False, True) is False:
                     return
 
-                self.set_syncdate(NewSyncData)
+                if DeletionSyncComplete:
+                    self.set_syncdate(NewSyncData)
+                else:
+                    self.set_syncdate(NewSyncData, LastDeletionSync)
                 self.finish_first_sync()
             finally:
-                if LastSyncTimeStart:
+                if LastContentSync:
                     self.StartupProgressThread = None
                     utils.close_ProgressBar(self.KodiStartSyncId)
 
@@ -570,17 +688,18 @@ class Library:
                 self.FirstSyncPending = False
 
     # Userdata change is an high priority task
-    def worker_userdata(self, IncrementalSync):
+    def worker_userdata(self, IncrementalSync, *, SkipEmptyCheck=False):
         if not self.wait_DatabaseInit(self.UserDataId):
             return False
         SQLs = {}
         try:
-            EmbyDB = dbio.DBOpenRO(self.ServerData['ServerId'], self.UserDataId)
-            try:
-                if not EmbyDB.has_Userdata():
-                    return True
-            finally:
-                dbio.DBCloseRO(self.ServerData['ServerId'], self.UserDataId)
+            if not SkipEmptyCheck:
+                EmbyDB = dbio.DBOpenRO(self.ServerData['ServerId'], self.UserDataId)
+                try:
+                    if not EmbyDB.has_Userdata():
+                        return True
+                finally:
+                    dbio.DBCloseRO(self.ServerData['ServerId'], self.UserDataId)
 
             # Read and acknowledge the same snapshot so a newer event cannot be deleted.
             SQLs = self.open_EmbyDBRW(self.UserDataId, True)
@@ -615,14 +734,13 @@ class Library:
                             if ReleaseCounter % 50 == 0:
                                 xbmc.sleep(0) # release GIL
 
-                            Item = json.loads(Item)
+                            Item = marshal.loads(Item)
 
                             if not ClassObject:
                                 ClassObject = self.load_libraryObject(Item['Type'], SQLs)
 
-                            if (Item['Type'] == "Movie" and SQLs["emby"].exist_UpdateItem(Item["Id"])
-                                    and Item['KodiFileId'] not in SQLs["video"].get_movieversion_fileids(Item['KodiItemId'])):
-                                continue  # The detail worker must restore the file before we consume its progress.
+                            if Item['Type'] in ("Movie", "Episode") and SQLs["emby"].exist_UpdateItem(Item["Id"]):
+                                continue  # Media details can change the file behind queued playback state.
 
                             SQLs["emby"].delete_Userdata(Item["Id"])
                             Continue, Update = self.update_UserData(index / RecordsPercent, index, Item, SQLs, KodiDBs, IncrementalSync, ClassObject, True, self.UserDataId, True)
@@ -640,8 +758,7 @@ class Library:
                     dbio.DBCloseRW(KodiDBs, self.UserDataId, SQLs)
 
             for Other in Others: # Unsynced content
-                Other = json.loads(Other)
-
+                Other = marshal.loads(Other)
                 if not SQLs["emby"].exist_UpdateItem(Other['Id']): # Do not remove items which are flagged for update
                     SQLs["emby"].delete_Userdata(Other['Id'])
                     common.set_RunTimeTicks(Other)
@@ -719,7 +836,8 @@ class Library:
                 RecordsPercent = UpdateItemsCount / 100
                 index = 0
                 try:
-                    UpdateItems, Others = self.ItemsSort(self.worker_update_generator, {}, UpdateItems, False, RecordsPercent)
+                    Generator = partial(self.worker_update_generator, IncrementalSync=IncrementalSync)
+                    UpdateItems, Others = self.ItemsSort(Generator, {}, UpdateItems, False, RecordsPercent)
                 except ItemQueryError as Error:
                     xbmc.log(f"EMBY.database.library: Detail query failed; pending updates retained: {Error}", xbmc.LOGERROR)
                     utils.close_ProgressBar(self.UpdateId)
@@ -748,11 +866,12 @@ class Library:
                                     if ReleaseCounter % 50 == 0:
                                         xbmc.sleep(0) # release GIL
 
-                                    Item = json.loads(Item)
-
+                                    Item = marshal.loads(Item)
 
                                     if not ClassObject:
                                         ClassObject = self.load_libraryObject(Item['Type'], SQLs)
+                                        if Item['Type'] == 'Movie':
+                                            ClassObject.RefreshedMovieIds = set()
 
                                     SQLs["emby"].delete_UpdateItem(Item['Id'])
 
@@ -771,7 +890,7 @@ class Library:
 
 
                     for Other in Others:
-                        Other = json.loads(Other)
+                        Other = marshal.loads(Other)
 
                         SQLs["emby"].delete_UpdateItem(Other['Id'])
 
@@ -788,8 +907,9 @@ class Library:
                 finally:
                     self.abort_Worker(self.UpdateId, SQLs)
 
-    def worker_update_generator(self, SQLs, UpdateItems, RecordsPercent):
+    def worker_update_generator(self, SQLs, UpdateItems, RecordsPercent, IncrementalSync=False):
         ProcessedCount = 0
+        BoxSets = {}
 
         for LibraryId, UpdateItemsArray in list(UpdateItems.items()):
             for ContentType, UpdateItemsData in list(UpdateItemsArray.items()):
@@ -805,14 +925,24 @@ class Library:
                 self.update_worker_progress(self.UpdateId, ProcessedCount / RecordsPercent, utils.Translate(33734), f"{LibraryName} / {ContentType}")
 
                 if ContentType == "unknown":
-                    ContentType = ["Person", "Studio", "Genre", "Tag", "BoxSet", "Movie", "Video", "Series", "Season", "Episode", "MusicArtist", "MusicGenre", "MusicVideo", "MusicAlbum", "Audio", "Playlist", "Folder"]
+                    AllTypes = ("Person", "Studio", "Genre", "Tag", "BoxSet", "Movie", "Video", "Series", "Season", "Episode", "MusicArtist", "MusicGenre", "MusicVideo", "MusicAlbum", "Audio", "Playlist", "Folder")
+                    if self.LibrarySyncedContent:
+                        SyncedTypes = {Type for Types in self.LibrarySyncedContent.values() for Type in Types}
+                        ContentType = [Type for Type in AllTypes if Type in SyncedTypes]
+                    else:
+                        ContentType = list(AllTypes)
                 else:
                     ContentType = [ContentType]
 
-                UpdateItemsDataTemp = copy.Object(UpdateItemsData)
+                UpdateItemsDataTemp = UpdateItemsData.copy()
 
                 for Item in self.API.get_Items_Ids(UpdateItemsData, ContentType, False, False, "", LibraryId, {}, {"Object": self.pause_workers, "Params": ("Startsync_http", SQLs, None)}, False, Strict=True):
                     ProcessedCount += 1
+                    if IncrementalSync and Item['Type'] in ("Movie", "Video") and not Item.get("ExtraType"):
+                        ParentId = Item.get('ParentId')
+                        if ParentId not in BoxSets:
+                            BoxSets[ParentId] = self.API.get_boxset_ids(ParentId) if ParentId else ()
+                        Item['BoxSetUpdates'] = BoxSets[ParentId]
 
                     yield True, Item
 
@@ -872,7 +1002,7 @@ class Library:
                                     if ReleaseCounter % 50 == 0:
                                         xbmc.sleep(0) # release GIL
 
-                                    Item = json.loads(Item)
+                                    Item = marshal.loads(Item)
 
                                     if not ClassObject:
                                         ClassObject = self.load_libraryObject(Item['Type'], SQLs)
@@ -888,7 +1018,7 @@ class Library:
                             dbio.DBCloseRW(KodiDBs, self.RemoveId, SQLs)
 
                     for Other in Others:
-                        Other = json.loads(Other)
+                        Other = marshal.loads(Other)
                         SQLs["emby"].delete_RemoveItem(Other['Id'])
 
                     if RefreshVideo or RefreshAudio:
@@ -1011,99 +1141,168 @@ class Library:
                     return False
 
                 self.create_worker_progress(self.LibraryAddId, 33238)
+                from time import monotonic
+                SyncStart = monotonic()
+                WaitSeconds = 0.0
+                WriteSeconds = 0.0
+                TypeStats = {}
                 MusicArtistUpdate = False
                 Completed = False
                 SQLs = {}
+                Databases = tuple(Database for Database in ("video", "music")
+                                  if any(Database in (Library[3] or "").split(",") for Library in AddedLibraries))
+                OpenKodiDBs = ",".join(Databases)
+                SetDateCache = getattr(utils, "set_convert_to_local_cache", None)
                 try:
+                    if callable(SetDateCache):
+                        SetDateCache(True)
                     SQLs = self.open_EmbyDBRW(self.LibraryAddId, False)
                     SQLs["emby"].delete_Index()
 
-                    # remove index (for faster inserts)
-                    dbio.DBOpenRW('video', self.LibraryAddId, SQLs)
-                    SQLs["video"].delete_Index()
-                    dbio.DBCloseRW('video', self.LibraryAddId, SQLs)
-                    dbio.DBOpenRW('music', self.LibraryAddId, SQLs)
-                    SQLs["music"].delete_Index()
-                    dbio.DBCloseRW('music', self.LibraryAddId, SQLs)
-                    dbio.DBOpenRW('texture', self.LibraryAddId, SQLs)
-                    SQLs["texture"].delete_Index()
-                    dbio.DBCloseRW('texture', self.LibraryAddId, SQLs)
+                    if OpenKodiDBs:
+                        dbio.DBOpenRW(OpenKodiDBs, self.LibraryAddId, SQLs)
+                        for Database in Databases:
+                            SQLs[Database].delete_Index()
+
+                    # Use a larger SQLite page cache during bulk import.
+                    for DbKey in ("emby",) + Databases:
+                        DbObj = SQLs.get(DbKey)
+                        Cursor = getattr(DbObj, "cursor", None)
+                        Conn = getattr(Cursor, "connection", None)
+                        if Conn is not None and hasattr(Conn, "execute"):
+                            try:
+                                Conn.execute("PRAGMA cache_size=-65536")
+                            except Exception:
+                                pass
+
+                    VideoDB = SQLs.get("video")
+                    if VideoDB is not None and hasattr(type(VideoDB), "enable_fresh_path_fastpath"):
+                        VideoDB.enable_fresh_path_fastpath()
+                        if hasattr(type(VideoDB), "drop_bulk_native_indexes"):
+                            VideoDB.drop_bulk_native_indexes()
 
                     # Add libraries
-                    AddedLibrariesPercent = len(AddedLibraries) / 100
-
                     for AddedLibraryIndex, AddedLibrary in enumerate(AddedLibraries, 1): # AddedLibrary -> LibraryId, LibraryName, EmbyType, KodiDB, KodiDBs
-                        AddedLibraryProgress = int(AddedLibraryIndex / AddedLibrariesPercent)
+                        AddedLibraryProgress = AddedLibraryIndex * 95 // len(AddedLibraries)
+                        EmbyType = AddedLibrary[2]
 
-                        if AddedLibrary[2] == "MusicArtist":
+                        if EmbyType == "MusicArtist":
                             MusicArtistUpdate = True
 
                         self.update_worker_progress(self.LibraryAddId, AddedLibraryProgress, utils.Translate(33238), AddedLibrary[1])
-                        SQLs["emby"].add_LibrarySyncedMirrow(AddedLibrary[0], AddedLibrary[1], AddedLibrary[2], AddedLibrary[3])
+                        SQLs["emby"].add_LibrarySyncedMirrow(AddedLibrary[0], AddedLibrary[1], EmbyType, AddedLibrary[3])
                         self.load_LibrarySynced(SQLs)
-                        dbio.DBOpenRW(AddedLibrary[3], self.LibraryAddId, SQLs)
                         self.API.update_Progress(self.LibraryAddId, 0)
 
-                        if AddedLibrary[2] in ("Movie", "Video", "MusicVideo", "Series") and "video" in SQLs and SQLs["video"]:
-                            TagObject = tag.Tag(self, SQLs)
+                        TypeSQLs = self._scoped_sqls(SQLs, AddedLibrary[3])
+
+                        if EmbyType in ("Movie", "Video", "MusicVideo", "Series") and TypeSQLs.get("video"):
+                            TagObject = tag.Tag(self, TypeSQLs)
                             TagObject.change({"LibraryId": AddedLibrary[0], "Type": "Tag", "Id": f"{utils.MappingIds['Tag']}00{AddedLibrary[0]}", "Name": AddedLibrary[1], "Memo": "library"}, False) # add library name as tag
 
-                            if AddedLibrary[2] in ("Movie", "Video"):
+                            if EmbyType in ("Movie", "Video"):
                                 TagObject.change({"LibraryId": AddedLibrary[0], "Type": "Tag", "Id": f"{utils.MappingIds['Tag']}01{AddedLibrary[0]}", "Name": "Movies (Favorites)", "Memo": "favorite"}, False) # add library favorits as tag
-                            elif AddedLibrary[2] == "MusicVideo":
+                            elif EmbyType == "MusicVideo":
                                 TagObject.change({"LibraryId": AddedLibrary[0], "Type": "Tag", "Id": f"{utils.MappingIds['Tag']}02{AddedLibrary[0]}", "Name": "Musicvideos (Favorites)", "Memo": "favorite"}, False) # add library favorits as tag
-                            elif AddedLibrary[2] == "Series":
+                            elif EmbyType == "Series":
                                 TagObject.change({"LibraryId": AddedLibrary[0], "Type": "Tag", "Id": f"{utils.MappingIds['Tag']}03{AddedLibrary[0]}", "Name": "TVShows (Favorites)", "Memo": "favorite"}, False) # add library favorits as tag
 
                             del TagObject
 
+                        EmbyDB = SQLs["emby"]
+                        if hasattr(type(EmbyDB), "preload_sync_kodi_ids"):
+                            if EmbyType in ("Movie", "Video", "MusicVideo", "Series", "Episode"):
+                                for CacheType in ("Person", "Genre", "Tag", "Studio"):
+                                    EmbyDB.preload_sync_kodi_ids(CacheType)
+                            if EmbyType == "Episode":
+                                EmbyDB.preload_sync_kodi_ids("Series")
+                                EmbyDB.preload_sync_kodi_ids("Season")
+                        if hasattr(type(EmbyDB), "enable_existing_id_index") and EmbyType in ("Movie", "Episode", "Series", "Season", "Video", "BoxSet", "Genre", "Tag", "Studio", "Folder", "Audio", "MusicAlbum", "MusicArtist", "MusicGenre", "MusicVideo"):
+                            EmbyDB.enable_existing_id_index(EmbyType)
+
                         # Add Item
-                        ClassObject = self.load_libraryObject(AddedLibrary[2], SQLs)
+                        ClassObject = self.load_libraryObject(EmbyType, TypeSQLs)
+                        if ClassObject is not None:
+                            try:
+                                ClassObject._ScopedDBs = AddedLibrary[3]
+                            except AttributeError:
+                                pass
+                        TrackUserData = EmbyType in getattr(utils, "FavoriteTypes", ())
+                        ItemsStream = self.API.get_Items(AddedLibrary[0], (EmbyType,), False, {}, self.LibraryAddId, {"Object": self.pause_workers, "Params": (self.LibraryAddId, SQLs, ClassObject)}, True)
+                        if EmbyType == "BoxSet" and hasattr(type(self.API), "prefetch_boxset_contents"):
+                            ItemsStream = self.API.prefetch_boxset_contents(ItemsStream)
 
-                        for ItemIndex, Item in enumerate(self.API.get_Items(AddedLibrary[0], (AddedLibrary[2],), False, {}, self.LibraryAddId, {"Object": self.pause_workers, "Params": (self.LibraryAddId, SQLs, ClassObject)}, True), 1):
-                            # Add Content
-                            Item["LibraryId"] = AddedLibrary[0]
-                            self.API.update_Progress(self.LibraryAddId, ItemIndex)
+                        TypeWait = 0.0
+                        TypeWrite = 0.0
+                        TypeCount = 0
+                        ActiveKodiDBs = OpenKodiDBs or AddedLibrary[3]
 
-                            if not self.update_Item(AddedLibraryProgress, ItemIndex, Item, SQLs, AddedLibrary[3], False, ClassObject, self.LibraryAddId):
-                                del ClassObject
-                                self.API.update_Progress(self.LibraryAddId, -1)
-                                return False
+                        try:
+                            ItemIter = iter(ItemsStream)
+                            ItemIndex = 0
+                            while True:
+                                FetchStart = monotonic()
+                                try:
+                                    Item = next(ItemIter)
+                                except StopIteration:
+                                    TypeWait += monotonic() - FetchStart
+                                    break
+                                TypeWait += monotonic() - FetchStart
+                                ItemIndex += 1
+                                TypeCount += 1
 
-                            # Add UserData
-                            UpdateKodiFavorites = AddedLibrary[2] != "MusicArtist" # skip favorite updates, they must be refreshed last
+                                # Add Content
+                                Item["LibraryId"] = AddedLibrary[0]
+                                ItemWriteStart = monotonic()
 
-                            with utils.SafeLock(LockPause):
-                                Continue, _ = self.update_UserData(AddedLibraryProgress, ItemIndex, Item, SQLs, AddedLibrary[3], False, ClassObject, UpdateKodiFavorites, self.LibraryAddId, False)
+                                if not self.update_Item(AddedLibraryProgress, ItemIndex, Item, SQLs, ActiveKodiDBs, False, ClassObject, self.LibraryAddId):
+                                    del ClassObject
+                                    self.API.update_Progress(self.LibraryAddId, -1)
+                                    return False
 
-                            if not Continue:
-                                del ClassObject
-                                self.API.update_Progress(self.LibraryAddId, -1)
-                                utils.close_ProgressBar(self.LibraryAddId)
-                                return False
+                                # Add UserData (skip newly inserted unwatched/unfavorited items to avoid redundant DB + FavoriteQueue work)
+                                if TrackUserData and self.needs_initial_userdata(Item):
+                                    UpdateKodiFavorites = EmbyType != "MusicArtist" # skip favorite updates, they must be refreshed last
+
+                                    with utils.SafeLock(LockPause):
+                                        Continue, _ = self.update_UserData(AddedLibraryProgress, ItemIndex, Item, SQLs, ActiveKodiDBs, False, ClassObject, UpdateKodiFavorites, self.LibraryAddId, False)
+
+                                    if not Continue:
+                                        del ClassObject
+                                        self.API.update_Progress(self.LibraryAddId, -1)
+                                        utils.close_ProgressBar(self.LibraryAddId)
+                                        return False
+
+                                TypeWrite += monotonic() - ItemWriteStart
+                        finally:
+                            CloseStream = getattr(ItemsStream, "close", None)
+                            if CloseStream:
+                                CloseStream()
 
                         del ClassObject
+                        WaitSeconds += TypeWait
+                        WriteSeconds += TypeWrite
+                        PrevCount, PrevWait, PrevWrite = TypeStats.get(EmbyType, (0, 0.0, 0.0))
+                        TypeStats[EmbyType] = (PrevCount + TypeCount, PrevWait + TypeWait, PrevWrite + TypeWrite)
 
                         if not SQLs["emby"]:
                             return False
 
-                        SQLs["emby"].add_LibrarySynced(AddedLibrary[0], AddedLibrary[1], AddedLibrary[2], AddedLibrary[3])
-                        SQLs["emby"].remove_LibraryAdd(AddedLibrary[0], AddedLibrary[1], AddedLibrary[2], AddedLibrary[3])
+                        SQLs["emby"].add_LibrarySynced(AddedLibrary[0], AddedLibrary[1], EmbyType, AddedLibrary[3])
+                        SQLs["emby"].remove_LibraryAdd(AddedLibrary[0], AddedLibrary[1], EmbyType, AddedLibrary[3])
                         self.load_LibrarySynced(SQLs)
-                        dbio.DBCloseRW(AddedLibrary[3], self.LibraryAddId, SQLs)
 
-                    # add index
-                    dbio.DBOpenRW('video', self.LibraryAddId, SQLs)
-                    SQLs["video"].add_Index()
-                    dbio.DBCloseRW('video', self.LibraryAddId, SQLs)
-                    dbio.DBOpenRW('music', self.LibraryAddId, SQLs)
-                    SQLs["music"].add_Index()
-                    dbio.DBCloseRW('music', self.LibraryAddId, SQLs)
-                    dbio.DBOpenRW("texture", self.LibraryAddId, SQLs)
-                    SQLs["texture"].add_Index()
-                    dbio.DBCloseRW("texture", self.LibraryAddId, SQLs)
-                    SQLs["emby"].add_Index()
-                    self.close_Worker(self.LibraryAddId, True, True, SQLs)
+                    IndexStart = monotonic()
+                    KodiDatabases = tuple(Database for Database in Databases if SQLs.get(Database))
+                    DatabaseCount = len(KodiDatabases) + 1
+                    DatabaseNames = {"video": 33926, "music": 33927}
+                    for Position, Database in enumerate(KodiDatabases):
+                        self.rebuild_bulk_indexes(SQLs[Database], utils.Translate(DatabaseNames[Database]), Position, DatabaseCount)
+                    if KodiDatabases:
+                        dbio.DBCloseRW(",".join(KodiDatabases), self.LibraryAddId, SQLs)
+                    self.rebuild_bulk_indexes(SQLs["emby"], utils.Translate(33928), len(KodiDatabases), DatabaseCount)
+                    self.close_Worker(self.LibraryAddId, True, True, SQLs, ShowCompletion=True)
+                    IndexSeconds = monotonic() - IndexStart
                     Completed = True
 
 
@@ -1112,15 +1311,30 @@ class Library:
                         favorites.update_MusicArtist(self)
 
                     # refresh
+                    PostStart = monotonic()
                     self.Views.update_nodes()
                     cache.reset()
+                    PostSeconds = monotonic() - PostStart
+                    TotalSeconds = monotonic() - SyncStart
+                    TopTypes = ", ".join(
+                        f"{Kind}:{Count}(wait={Wait:.1f}s,write={Write:.1f}s)"
+                        for Kind, (Count, Wait, Write) in sorted(TypeStats.items(), key=lambda Entry: Entry[1][1] + Entry[1][2], reverse=True)
+                        if Count > 0
+                    )
+                    xbmc.log(
+                        f"EMBY.database.library: Full sync timing: total={TotalSeconds:.2f}s wait={WaitSeconds:.2f}s "
+                        f"write={WriteSeconds:.2f}s index_commit={IndexSeconds:.2f}s post={PostSeconds:.2f}s | {TopTypes}",
+                        getattr(xbmc, "LOGINFO", 1),
+                    )
                 except Exception as Error:
                     xbmc.log(f"EMBY.database.library: Worker failed; pending work retained: {self.LibraryAddId} / {type(Error).__name__}", xbmc.LOGERROR)
                     return False
                 finally:
+                    if callable(SetDateCache):
+                        SetDateCache(False)
                     self.abort_Worker(self.LibraryAddId, SQLs)
                     if not Completed and not utils.SystemShutdown:
-                        self.restore_indexes()
+                        self.restore_indexes(Databases)
 
         self.RunJobs(False, False)
         return True
@@ -1155,6 +1369,20 @@ class Library:
 
         del Item
         return True
+
+    @staticmethod
+    def needs_initial_userdata(Item):
+        if Item.get('UpdateItem') is not False or Item.get('ReusedKodiItem') or Item.get('Type') == 'Playlist':
+            return True
+        UserData = Item.get('UserData') or {}
+        return bool(
+            UserData.get('IsFavorite')
+            or Item.get('IsFavorite')
+            or UserData.get('Played')
+            or UserData.get('PlayCount')
+            or UserData.get('PlaybackPositionTicks')
+            or UserData.get('LastPlayedDate')
+        )
 
     def update_UserData(self, ProgressValue, ItemIndex, Item, SQLs, KodiDBs, IncrementalSync, ClassObject, UpdateFavorite, WorkerId, UpdateProgress):
         if UpdateProgress:
@@ -1226,10 +1454,16 @@ class Library:
                         self.LockDBRWOpen.release()
                         raise
                 if ClassObject:
-                    ClassObject.update_SQLs(SQLs)
+                    ScopedDBs = getattr(ClassObject, "_ScopedDBs", None)
+                    ClassObject.update_SQLs(self._scoped_sqls(SQLs, ScopedDBs) if isinstance(ScopedDBs, str) else SQLs)
             finally:
                 LockPause.release()
         return True
+
+    @staticmethod
+    def _scoped_sqls(SQLs, KodiDBs):
+        Allowed = ("emby",) + tuple(Db for Db in (KodiDBs or "").split(",") if Db in ("video", "music"))
+        return {Key: SQLs[Key] for Key in Allowed if Key in SQLs}
 
     def load_libraryObject(self, MediaType, SQLs):
         if MediaType == "Movie":
@@ -1286,6 +1520,24 @@ class Library:
 
         return None
 
+    def _get_pending_jobs(self):
+        LibraryType = type(self)
+        for MethodName in ("worker_userdata", "worker_remove", "worker_update", "worker_library_remove", "worker_library_add"):
+            if getattr(getattr(self, MethodName, None), "__func__", None) is not getattr(LibraryType, MethodName):
+                return None
+        ServerId = self.ServerData.get("ServerId")
+        if not ServerId:
+            return None
+        try:
+            EmbyDB = dbio.DBOpenRO(ServerId, "RunJobs")
+            try:
+                GetPending = getattr(EmbyDB, "get_pending_jobs", None)
+                return GetPending() if GetPending else None
+            finally:
+                dbio.DBCloseRO(ServerId, "RunJobs")
+        except sqlite3.Error:
+            return None
+
     def RunJobs(self, IncrementalSync, DropJobs):
         if utils.SystemShutdown or not self.SettingsLoaded or self.JobBusy:
             return False
@@ -1293,23 +1545,48 @@ class Library:
         if DropJobs:
             self.JobBusy = True
         try:
-            UserDataComplete = self.worker_userdata(IncrementalSync) is not False
+            Pending = self._get_pending_jobs()
+            if Pending is None:
+                UserDataComplete = self.worker_userdata(IncrementalSync) is not False
+            elif Pending["userdata"]:
+                UserDataComplete = self.worker_userdata(IncrementalSync, SkipEmptyCheck=True) is not False
+            else:
+                UserDataComplete = True
+
             Busy = utils.SyncPause.get(self.ServerBusyId, False)
-            Complete = not Busy and self.worker_remove(IncrementalSync) and self.worker_update(IncrementalSync)
+            if Busy:
+                Complete = False
+                RanContent = False
+            else:
+                RanRemove = Pending is None or Pending["remove"]
+                RemoveOk = self.worker_remove(IncrementalSync) if RanRemove else True
+                RanUpdate = RemoveOk and (Pending is None or Pending["update"] or RanRemove)
+                UpdateOk = self.worker_update(IncrementalSync) if RanUpdate else True
+                Complete = bool(RemoveOk and UpdateOk)
+                RanContent = RanRemove or RanUpdate
+
             if Busy or Complete:
-                if self.worker_library_remove():
-                    if self.worker_library_add() is False:
+                RanLibRemove = Pending is None or Pending["library_remove"]
+                LibRemoveOk = self.worker_library_remove() if RanLibRemove else True
+                if LibRemoveOk:
+                    RanLibAdd = Pending is None or Pending["library_add"] or RanLibRemove
+                    if RanLibAdd and self.worker_library_add() is False:
                         Complete = False
+                    RanContent = RanContent or RanLibRemove or RanLibAdd
                 else:
                     Complete = False
-            UserDataComplete = self.worker_userdata(IncrementalSync) is not False and UserDataComplete
+
+            if Pending is None or RanContent:
+                UserDataComplete = self.worker_userdata(IncrementalSync) is not False and UserDataComplete
+
             Complete = bool(Complete and UserDataComplete and not utils.SystemShutdown)
             # Startup owns its final checkpoint and reload; background retries may finish later.
             if Complete and not self.LockKodiStartSync.locked():
                 self.finish_first_sync()
             return Complete
         finally:
-            self.JobBusy = False
+            if DropJobs:
+                self.JobBusy = False
 
     # Select from libraries synced. Either update or repair libraries.
     # Send event back to service.py
@@ -1458,7 +1735,6 @@ class Library:
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "MusicArtist", "video")
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "Tag", "video")
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "MusicVideo", "video")
-                        SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "BoxSet", "video")
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "Folder", "none")
                     elif library_type == 'homevideos':
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "Genre", "video")
@@ -1473,7 +1749,6 @@ class Library:
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "Series", "video")
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "Season", "video")
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "Episode", "video")
-                        SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "BoxSet", "video")
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "Folder", "none")
                     elif library_type in ('music', 'audiobooks', 'podcasts'):
                         SQLs["emby"].add_LibraryAdd(LibraryId, library_name, "MusicGenre", "music")
@@ -1579,6 +1854,9 @@ class Library:
     # Add item_id to removed queue
 
     def Worker_is_paused(self, WorkerId):
+        if WorkerId == "RunSyncJobsAsync" and self.LockKodiStartSync.locked():
+            return True
+
         for Key, Busy in list(utils.SyncPause.items()):
             if Busy:
                 if WorkerId.endswith("remove") and Key == self.ServerBusyId: # Continue removes, even emby server is busy
@@ -1606,29 +1884,45 @@ class Library:
 
 
     def ItemsSort(self, GeneratorFunction, SQLs, Items, Reverse, RecordsPercent):
-        SortItems = {'Movie': set(), 'Video': set(), 'BoxSet': set(), 'MusicVideo': set(), 'Series': set(), 'Episode': set(), 'MusicAlbum': set(), 'MusicArtist': set(), 'AlbumArtist': set(), 'Season': set(), 'Folder': set(), 'Audio': set(), 'Genre': set(), 'MusicGenre': set(), 'Tag': set(), 'Person': set(), 'Studio': set(), 'Playlist': set()}
-        Others = set()
-        ReleaseCounter = 0
+        # Pack temporary records in memory to keep large updates compact. These bytes
+        # are produced and consumed here. Use JSON equality only for repeated IDs.
+        SortItems = {MediaType: [] for MediaType in
+            ('Movie', 'Video', 'BoxSet', 'MusicVideo', 'Series', 'Episode', 'MusicAlbum', 'MusicArtist',
+             'AlbumArtist', 'Season', 'Folder', 'Audio', 'Genre', 'MusicGenre', 'Tag', 'Person', 'Studio', 'Playlist')}
+        Others = []
+        Seen = {}
 
-        for Valid, Item in GeneratorFunction(SQLs, Items, RecordsPercent):
-            ReleaseCounter += 1
-
-            if ReleaseCounter % 100 == 0:
+        for Index, (Valid, Item) in enumerate(GeneratorFunction(SQLs, Items, RecordsPercent), 1):
+            if Index % 100 == 0:
                 xbmc.sleep(0) # release GIL
 
             if not Item:
                 continue
 
-            if Valid:
-
-                if Item['Type'] in SortItems:
-                    SortItems[Item['Type']].add(json.dumps(Item)) # Dict is not hashable (not possible adding "dict" to "set") -> convert to json string necessary
-                else: # e.g. PlaceHolder
-                    xbmc.log(f"EMBY.database.library: Unsupported item type: {Item['Type']}", xbmc.LOGDEBUG)
-                    Others.add(json.dumps(Item))
+            MediaType = Item['Type'] if Valid else None
+            if MediaType in SortItems:
+                Group = SortItems[MediaType]
             else:
-                Others.add(json.dumps(Item))
-                continue
+                if Valid:  # e.g. PlaceHolder
+                    xbmc.log(f"EMBY.database.library: Unsupported item type: {MediaType}", xbmc.LOGDEBUG)
+                MediaType = None
+                Group = Others
+
+            Key = (MediaType, Item.get('Id'))
+            Previous = Seen.get(Key)
+            if Previous is not None:
+                if isinstance(Previous, bytes):
+                    Previous = {json.dumps(marshal.loads(Previous))}
+                    Seen[Key] = Previous
+                Serialized = json.dumps(Item)
+                if Serialized in Previous:
+                    continue
+                Previous.add(Serialized)
+
+            Packed = marshal.dumps(Item)
+            if Previous is None:
+                Seen[Key] = Packed
+            Group.append(Packed)
 
         if Reverse: # on remove, reverse sort order
             return {"video": [SortItems['Person'], SortItems['Studio'], SortItems['Genre'], SortItems['Tag'], SortItems['BoxSet'], SortItems['Video'], SortItems['Movie'], SortItems['Episode'], SortItems['Season'], SortItems['Series']], "music,video": [SortItems['MusicGenre'], SortItems['Audio'], SortItems['MusicVideo'], SortItems['MusicAlbum'], SortItems['MusicArtist'], SortItems['Playlist']], "none": [SortItems['Folder']]}, Others

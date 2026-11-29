@@ -6,6 +6,7 @@ import json
 import re
 from urllib.parse import quote, unquote, urlsplit
 from datetime import datetime, timezone
+from time import monotonic
 
 import xbmcvfs
 import xbmc
@@ -76,6 +77,7 @@ SyncPause = {}  # keys: playing, kodi_sleep, embyserverID, kodi_rw, priority (th
 SyncPauseCondition = threading.Condition(threading.Lock())
 EmbyServerOnlineCondition = threading.Condition(threading.Lock())
 WidgetRefresh = {"video": False, "music": False}
+WidgetRefreshCount = {"video": 0, "music": 0}
 SyncFavorites = False
 LibraryIndependentProgress = False
 Dialog = xbmcgui.Dialog()
@@ -156,25 +158,42 @@ def SendJson(Method, Params, ForceBreak):
     return {}
 
 # Progress bars
-def create_ProgressBar(TaskId, Header, Message):
+def create_ProgressBar(TaskId, Header, Message, Delay=0):
     with SafeLock(ProgressBarsLock):
         if TaskId not in ProgressBars[1]:
-            ProgressBars[1][TaskId] = [Header, Message, 0, None]
+            ShowAt = monotonic() + Delay if Delay else 0
+            ProgressBars[1][TaskId] = [Header, Message, 0, None, None, ShowAt]
 
-        if ProgressBars[0] and not ProgressBars[1][TaskId][3]: # Progress bars enabled
-            ProgressBars[1][TaskId][3] = xbmcgui.DialogProgressBG()
-            ProgressBars[1][TaskId][3].create(ProgressBars[1][TaskId][0], ProgressBars[1][TaskId][1])
+        Bar = ProgressBars[1][TaskId]
+        if ProgressBars[0] and not Bar[3] and (not Bar[5] or monotonic() >= Bar[5]): # Progress bars enabled
+            Bar[3] = xbmcgui.DialogProgressBG()
+            Bar[3].create(Bar[0], Bar[1])
 
 def update_ProgressBar(TaskId, Value, Header, Message):
     with SafeLock(ProgressBarsLock):
         if TaskId in ProgressBars[1]:
+            Bar = ProgressBars[1][TaskId]
             Value = int(Value)
-            ProgressBars[1][TaskId][0] = Header
-            ProgressBars[1][TaskId][1] = Message
-            ProgressBars[1][TaskId][2] = Value
+            HeaderStage = Header.partition(": ")[0] if isinstance(Header, str) else Header
+            PrevStage = Bar[0].partition(": ")[0] if isinstance(Bar[0], str) else Bar[0]
+            StageChanged = HeaderStage != PrevStage
+            Finishing = Bar[2] < 100 <= Value
+            Bar[:3] = Header, Message, Value
 
-            if ProgressBars[1][TaskId][3]:
-                ProgressBars[1][TaskId][3].update(Value, ProgressBars[1][TaskId][0], ProgressBars[1][TaskId][1])
+            if not Bar[3] and ProgressBars[0] and Bar[5]:
+                Now = monotonic()
+                if Now >= Bar[5]:
+                    Bar[3] = xbmcgui.DialogProgressBG()
+                    Bar[3].create(Bar[0], Bar[1])
+                    Bar[3].update(Value, Header, Message)
+                    Bar[4] = Now
+                return
+
+            if Bar[3]:
+                Now = monotonic()
+                if Bar[4] is None or StageChanged or Finishing or Now - Bar[4] >= 1 / 60:
+                    Bar[3].update(Value, Header, Message)
+                    Bar[4] = Now
 
 def close_ProgressBar(TaskId):
     with SafeLock(ProgressBarsLock):
@@ -199,9 +218,11 @@ def openall_ProgressBar():
         ProgressBars[0] = True
 
         for ProgressBar in ProgressBars[1].values():
-            ProgressBar[3] = xbmcgui.DialogProgressBG()
-            ProgressBar[3].create(ProgressBar[0], ProgressBar[1])
-            ProgressBar[3].update(ProgressBar[2], ProgressBar[0], ProgressBar[1])
+            if not ProgressBar[5] or monotonic() >= ProgressBar[5]:
+                ProgressBar[3] = xbmcgui.DialogProgressBG()
+                ProgressBar[3].create(ProgressBar[0], ProgressBar[1])
+                ProgressBar[3].update(ProgressBar[2], ProgressBar[0], ProgressBar[1])
+                ProgressBar[4] = monotonic()
 
 # Kodi workaround as it has flaws with blocking code
 class SafeLock:
@@ -256,8 +277,12 @@ def RunSyncJobsAsync():
 
 def update_SyncPause(Key, Value):
     with SafeLock(SyncPauseCondition):
+        Resumed = bool(SyncPause.get(Key)) and not Value
         SyncPause[Key] = Value
         SyncPauseCondition.notify_all()
+
+    if Resumed:
+        unset_SyncLock()
 
 def clear_SyncPause():
     global SyncPause
@@ -273,35 +298,64 @@ def refresh_widgets(isVideo):
                 return
 
             WidgetRefresh['video'] = True
+            WidgetRefreshCount['video'] += 1
             xbmc.executebuiltin('UpdateLibrary(video,/EMBY_widget_refresh_trigger_video/,false)')
         else:
             if WidgetRefresh['music']:
                 return
 
             WidgetRefresh['music'] = True
+            WidgetRefreshCount['music'] += 1
             xbmc.executebuiltin('UpdateLibrary(music,/EMBY_widget_refresh_trigger_music/,true)')
 
 # image:// Kodi uses the jobqueue for http calls "async" -> prevents blocking stat requests.
 # image://specialtype@ forces Kodi to disable autorefresh cache write the path with image://specialtype@ prefix into the texture.db. Otherwise it would be unquoted to http://127.0.0.1 and written into texture.db
 # from xbmc code: image://[type@]<url_encoded_path>?options
 # Kodi 21 does not support custom specialtypes
+ArtworkRedirectOptions = "|redirect-limit=1000&failonerror=false"
+ArtworkProxyPathEncoded = quote("dav://127.0.0.1:57342/picture/", safe='')
+ArtworkRedirectOptionsEncoded = quote(ArtworkRedirectOptions, safe='')
+ArtworkUrlSafe = re.compile(r'^[A-Za-z0-9._~-]+$')
+
 def image_url(ServerId, ItemId, ImageType, ImageTag, ItemType="", ImageIndex=0):
-    Profile = artwork.profile_for(ItemType, ImageType)
-    Format = artwork.PROFILES[Profile][2]
-    Code = artwork.SOURCE_CODES[ImageType]
+    SpecCache = globals().setdefault("_ArtworkSpecCache", {})
+    SpecKey = (ItemType, ImageType)
+    Spec = SpecCache.get(SpecKey)
+    if Spec is None:
+        Profile = artwork.profile_for(ItemType, ImageType)
+        Spec = (Profile, artwork.PROFILES[Profile][2], artwork.SOURCE_CODES[ImageType])
+        SpecCache[SpecKey] = Spec
+    Profile, Format, Code = Spec
     Filename = "noimage" if ImageTag == "noimage" else "unknown"
     # Keep the empty reserved URL field; artwork carries no text payload.
-    Path = (f"dav://127.0.0.1:57342/picture/{ServerId}/"
-            f"p-{ItemId}-{ImageIndex}-{Code}-{ImageTag}--{Profile}.{Format}")
-    return image_url_encode(Path, f"{Filename}.{Format}")
+    Provider = "epg" if DatabaseFiles["texture-version"] <= 13 else "emby"
+    ServerIdStr = str(ServerId)
+    ServerCache = globals().setdefault("_ArtworkServerIdCache", {})
+    EncodedServerId = ServerCache.get(ServerIdStr)
+    if EncodedServerId is None:
+        EncodedServerId = ServerIdStr if ArtworkUrlSafe.fullmatch(ServerIdStr) else quote(ServerIdStr, safe='')
+        if len(ServerCache) >= 64:
+            ServerCache.clear()
+        ServerCache[ServerIdStr] = EncodedServerId
+    ItemIdStr = str(ItemId)
+    ImageTagStr = str(ImageTag)
+    Segment = f"p-{ItemIdStr}-{ImageIndex}-{Code}-{ImageTagStr}--{Profile}.{Format}"
+    if (ItemIdStr.isascii() and ItemIdStr.isalnum()
+            and ImageTagStr.isascii() and ImageTagStr.isalnum()
+            and isinstance(ImageIndex, int)):
+        EncodedSegment = Segment
+    elif ArtworkUrlSafe.fullmatch(Segment):
+        EncodedSegment = Segment
+    else:
+        EncodedSegment = quote(Segment, safe='')
+    return f"image://{Provider}@{ArtworkProxyPathEncoded}{EncodedServerId}%2F{EncodedSegment}{ArtworkRedirectOptionsEncoded}/{Filename}.{Format}"
 
 
 def image_url_encode(url, Filename):
+    url = f"{url}{ArtworkRedirectOptions}"
     if DatabaseFiles["texture-version"] <= 13: # Kodi 21
-        url = f"{url}|redirect-limit=1000&failonerror=false"
         return f"image://epg@{quote(url, safe='')}/{Filename}"
 
-    url = f"{url}|redirect-limit=1000&failonerror=false"
     return f"image://emby@{quote(url, safe='')}/{Filename}"
 
 def image_url_decode(url, KeepUrlParams=False):
@@ -771,32 +825,63 @@ def get_unix_ticks(Date):
     except:
         return 0
 
+_ConvertToLocalState = threading.local()
+
+def set_convert_to_local_cache(Enabled):
+    State = globals().get("_ConvertToLocalState")
+    if State is None:
+        State = threading.local()
+        globals()["_ConvertToLocalState"] = State
+    State.cache = {} if Enabled else None
+
 def convert_to_local(date_input, DateOnly, YearOnly):
-    if not date_input or str(date_input) == "0":
+    if not date_input or date_input == "0":
         return "0"
 
+    if isinstance(date_input, int) and not isinstance(date_input, bool):
+        if not 100 <= date_input <= 9000:
+            return "0"
+        if YearOnly:
+            return date_input
+        if DateOnly:
+            return f"{date_input:04d}-01-01"
+        return f"{date_input:04d}-01-01 00:00:00"
+
+    Cache = None
+    CacheKey = None
+    if isinstance(date_input, str):
+        State = globals().get("_ConvertToLocalState")
+        if State is not None:
+            Cache = getattr(State, "cache", None)
+        if Cache is not None:
+            CacheKey = (date_input, DateOnly, YearOnly)
+            Cached = Cache.get(CacheKey)
+            if Cached is not None:
+                return Cached
+
     try:
-        if isinstance(date_input, (int, float)):
-            dt = datetime(date_input, 1, 1, tzinfo=timezone.utc)
+        if isinstance(date_input, float):
+            dt = datetime(date_input, 1, 1)
         elif isinstance(date_input, str):
             if len(date_input) < 10:
                 return "0"
 
+            RawDate = date_input
             Zulu = False
 
-            if date_input.endswith("Z"):
+            if RawDate.endswith("Z"):
                 Zulu = True
-                date_input = date_input[:-1]
+                RawDate = RawDate[:-1]
 
-            Pos = date_input.find(".")
+            Pos = RawDate.find(".")
 
             if Pos != -1:
-                date_input = date_input[:Pos]
+                RawDate = RawDate[:Pos]
 
             if Zulu:
-                date_input += "+00:00"
+                RawDate += "+00:00"
 
-            dt = datetime.fromisoformat(date_input)
+            dt = datetime.fromisoformat(RawDate)
 
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
@@ -815,12 +900,17 @@ def convert_to_local(date_input, DateOnly, YearOnly):
             local_dt = dt.astimezone(LocalTimezone) if dt.tzinfo else dt.replace(tzinfo=LocalTimezone)
 
         if YearOnly:
-            return local_dt.year
+            Result = local_dt.year
+        elif DateOnly:
+            Result = f"{local_dt.year:04d}-{local_dt.month:02d}-{local_dt.day:02d}"
+        else:
+            Result = f"{local_dt.year:04d}-{local_dt.month:02d}-{local_dt.day:02d} {local_dt.hour:02d}:{local_dt.minute:02d}:{local_dt.second:02d}"
 
-        if DateOnly:
-            return f"{local_dt.year:04d}-{local_dt.month:02d}-{local_dt.day:02d}"
-
-        return f"{local_dt.year:04d}-{local_dt.month:02d}-{local_dt.day:02d} {local_dt.hour:02d}:{local_dt.minute:02d}:{local_dt.second:02d}"
+        if Cache is not None:
+            if len(Cache) >= 4096:
+                Cache.clear()
+            Cache[CacheKey] = Result
+        return Result
     except Exception:
         return "0"
 

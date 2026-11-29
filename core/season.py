@@ -40,15 +40,17 @@ class Season:
 
             if StackedKodiId:
                 Item['KodiItemId'] = StackedKodiId
+                Item['ReusedKodiItem'] = True
                 self.SQLs["emby"].add_reference_season(Item['Id'], Item['LibraryId'], Item['KodiItemId'], Item['KodiParentId'], Item['PresentationUniqueKey'])
 
                 return False
 
             Item['KodiItemId'] = self.SQLs["video"].create_entry_season()
         else:
-            self.SQLs["video"].common_db.delete_artwork(Item['KodiItemId'], "season")
+            self.SQLs["video"].common_db.replace_artwork(Item['KodiArtwork'], Item['KodiItemId'], "season")
 
-        self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], Item['KodiItemId'], "season")
+        if not Item['UpdateItem']:
+            self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], Item['KodiItemId'], "season")
 
         if Item['UpdateItem']:
             if Item['Name'] == "--NO INFO--": # Skip injected items updates

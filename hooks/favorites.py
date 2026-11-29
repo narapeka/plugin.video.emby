@@ -258,12 +258,13 @@ def get_Favorites():
         Favorites = Result.get("favourites", [])
 
         if Favorites: # Favorites can be "None"
-            FavoriteData = {"Favorites": Favorites, "Path": len(Favorites) * [""], "Filtered": len(Favorites) * [""], "Title": len(Favorites) * [""], "ImageUrl": len(Favorites) * [""]}
+            FavoriteData = {"Favorites": Favorites, "Path": len(Favorites) * [""], "Filtered": len(Favorites) * [""], "Identity": len(Favorites) * [None], "Title": len(Favorites) * [""], "ImageUrl": len(Favorites) * [""]}
 
             for Index, Favorite in enumerate(Favorites):
                 if 'path' in Favorite:
                     FavoriteData["Path"][Index] = Favorite['path']
                     FavoriteData["Filtered"][Index] = filter_path(Favorite['path'])
+                    FavoriteData["Identity"][Index] = emby_proxy_identity(Favorite['path'])
                 elif 'windowparameter' in Favorite:
                     FavoriteData["Path"][Index] = Favorite['windowparameter']
                     FavoriteData["Filtered"][Index] = filter_path(Favorite['windowparameter'])
@@ -273,7 +274,7 @@ def get_Favorites():
 
             return FavoriteData
 
-    return {"Favorites": [], "Path": [], "Filtered": [], "Title": [], "ImageUrl": []}
+    return {"Favorites": [], "Path": [], "Filtered": [], "Identity": [], "Title": [], "ImageUrl": []}
 
 def filter_path(Path):
     PathPos = Path.find("?")
@@ -282,6 +283,28 @@ def filter_path(Path):
         Path = Path[:PathPos]
 
     return Path
+
+def emby_proxy_identity(Path):
+    if not Path or Path.startswith("stack://"):
+        return None
+
+    BasePath = filter_path(Path).split("|", 1)[0]
+    if BasePath.startswith("http://127.0.0.1:57342/"):
+        Rest = BasePath[len("http://127.0.0.1:57342/"):]
+    elif BasePath.startswith("dav://127.0.0.1:57342/"):
+        Rest = BasePath[len("dav://127.0.0.1:57342/"):]
+    else:
+        return None
+
+    Parts = Rest.split("/")
+    if Parts and Parts[0] == "http":
+        Parts = Parts[1:]
+
+    # Match synced audio/musicvideo proxy URLs across legacy and single-ID MetaFolders.
+    if len(Parts) >= 6 and Parts[0] in ("audio", "musicvideos") and Parts[1] and Parts[2] and Parts[4]:
+        return (Parts[0], Parts[1], Parts[2], Parts[4])
+
+    return None
 
 def get_path(Favorite):
     if Favorite:
@@ -301,6 +324,8 @@ def delete_favorite(Favorite, Favorites, PathCheck):
         del Favorites["Favorites"][FoundIndex]
         del Favorites["Path"][FoundIndex]
         del Favorites["Filtered"][FoundIndex]
+        if "Identity" in Favorites:
+            del Favorites["Identity"][FoundIndex]
         del Favorites["Title"][FoundIndex]
         del Favorites["ImageUrl"][FoundIndex]
 
@@ -323,6 +348,15 @@ def get_existing_favorite(Favorite, Favorites, PathCheck):
         elif "?mode=playlist&" not in Path and PathFiltered in Favorites["Filtered"]:
             FoundInPathFiltered = True
             PathIndex = Favorites["Filtered"].index(PathFiltered)
+        else:
+            Identity = emby_proxy_identity(Path)
+            if Identity is not None:
+                Identities = Favorites.get("Identity")
+                if Identities is None:
+                    Identities = [emby_proxy_identity(ExistingPath) for ExistingPath in Favorites["Path"]]
+                if Identity in Identities:
+                    FoundInPathFiltered = True
+                    PathIndex = Identities.index(Identity)
 
     return FoundInPath, FoundInPathFiltered, PathIndex, bool(Path)
 
@@ -361,8 +395,9 @@ def emby_change_Favorite(): # Threaded / queued
         idx = 0
 
         for fav in reversed(Favorites):
-            if fav[2] not in seen:
-                seen.add(fav[2])
+            FavKey = emby_proxy_identity(fav[2]) or fav[2]
+            if FavKey not in seen:
+                seen.add(FavKey)
                 filtered[idx] = fav
                 idx += 1
 
@@ -383,19 +418,50 @@ def emby_change_Favorite(): # Threaded / queued
                         FavoriteNew = {"type": Favorite[4], "title": Favorite[3] , "thumbnail": Favorite[0], "windowparameter": Favorite[2], "window": Favorite[5]}
 
                     send_favorite(FavoriteNew)
-                else: # if favorite exists but title or artwork has changed
-                    if FavoritesCurrent["Favorites"][FoundIndex]["title"] != Favorite[3] or FavoritesCurrent["Favorites"][FoundIndex]["thumbnail"] != Favorite[0]:
-                        send_favorite(FavoritesCurrent["Favorites"][FoundIndex]) # remove existing favorite record
+                else: # if favorite exists but title, artwork or migrated proxy path has changed
+                    ExistingFav = FavoritesCurrent["Favorites"][FoundIndex]
+                    PathMigrated = Favorite[4] == "media" and emby_proxy_identity(Favorite[2]) is not None and ExistingFav.get("path") != Favorite[2]
+                    if ExistingFav["title"] != Favorite[3] or ExistingFav["thumbnail"] != Favorite[0] or PathMigrated:
+                        send_favorite(ExistingFav) # remove existing favorite record
 
                         if Favorite[4] == "media":
-                            FavoriteNew = {"type": FavoritesCurrent["Favorites"][FoundIndex]['type'], "title": Favorite[3] , "thumbnail": Favorite[0], "path": FavoritesCurrent["Favorites"][FoundIndex]['path']}
+                            FavoriteNew = {"type": ExistingFav['type'], "title": Favorite[3] , "thumbnail": Favorite[0], "path": Favorite[2] if PathMigrated else ExistingFav['path']}
                         else:
-                            FavoriteNew = {"type": FavoritesCurrent["Favorites"][FoundIndex]['type'], "title": Favorite[3] , "thumbnail": Favorite[0], "windowparameter": FavoritesCurrent["Favorites"][FoundIndex]['windowparameter'], "window": FavoritesCurrent["Favorites"][FoundIndex]['window']}
+                            FavoriteNew = {"type": ExistingFav['type'], "title": Favorite[3] , "thumbnail": Favorite[0], "windowparameter": ExistingFav['windowparameter'], "window": ExistingFav['window']}
 
                         send_favorite(FavoriteNew)
+                        FavoritesCurrent["Favorites"][FoundIndex] = FavoriteNew
+                        NewPath = FavoriteNew.get("path", FavoriteNew.get("windowparameter", ""))
+                        FavoritesCurrent["Path"][FoundIndex] = NewPath
+                        FavoritesCurrent["Filtered"][FoundIndex] = filter_path(NewPath)
+                        if "Identity" in FavoritesCurrent:
+                            FavoritesCurrent["Identity"][FoundIndex] = emby_proxy_identity(NewPath)
+                        FavoritesCurrent["Title"][FoundIndex] = Favorite[3]
+                        FavoritesCurrent["ImageUrl"][FoundIndex] = Favorite[0]
+
+                    ProxyIdentity = emby_proxy_identity(Favorite[2])
+                    if ProxyIdentity is not None:
+                        Identities = FavoritesCurrent.get("Identity")
+                        if Identities is None:
+                            Identities = [emby_proxy_identity(ExistingPath) for ExistingPath in FavoritesCurrent["Path"]]
+                        for DupIndex in range(len(Identities) - 1, -1, -1):
+                            if DupIndex != FoundIndex and Identities[DupIndex] == ProxyIdentity:
+                                send_favorite(FavoritesCurrent["Favorites"][DupIndex])
+                                del FavoritesCurrent["Favorites"][DupIndex]
+                                del FavoritesCurrent["Path"][DupIndex]
+                                del FavoritesCurrent["Filtered"][DupIndex]
+                                if "Identity" in FavoritesCurrent:
+                                    del FavoritesCurrent["Identity"][DupIndex]
+                                del FavoritesCurrent["Title"][DupIndex]
+                                del FavoritesCurrent["ImageUrl"][DupIndex]
+                                if DupIndex < FoundIndex:
+                                    FoundIndex -= 1
             else:
-                if FoundInPath or FoundInPathFiltered: # is not favorite and exist
-                    send_favorite(FavoritesCurrent["Favorites"][FoundIndex]) # remove existing favorite record
+                while FoundInPath or FoundInPathFiltered: # is not favorite and exist
+                    delete_favorite(None, FavoritesCurrent, Favorite[2])
+                    if emby_proxy_identity(Favorite[2]) is None:
+                        break
+                    FoundInPath, FoundInPathFiltered, FoundIndex, _ = get_existing_favorite(None, FavoritesCurrent, Favorite[2])
 
 def clear_reset_favorites(ServerIds):
     Favorites = get_Favorites()

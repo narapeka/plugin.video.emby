@@ -115,15 +115,23 @@ class EmbyServer:
                 utils.EmbyServerOnlineCondition.notify_all()
 
             self.Views.update_views()
-            self.Views.update_nodes()
 
             if utils.websocketenabled and not self.WebsocketRunning[0]:
                 self.WebsocketMessageQueue.clear()
                 utils.start_thread(self.Websocket.Message, ())
 
             self.http.start()
-            utils.start_thread(self.library.KodiStartSync, (self.Firstrun,))
+            if getattr(self, "EmbySession", None):
+                self.API.post_capabilities()
+            for AdditionalUserId in self.ServerData.get('AdditionalUsers', ()):
+                Session = self.EmbySession[0]
+                if not any(User['UserId'] == AdditionalUserId for User in Session.get('AdditionalUsers', ())):
+                    self.API.session_add_user(Session['Id'], AdditionalUserId, True)
+            Firstrun = self.Firstrun
             self.Firstrun = False
+            utils.update_SyncPause(StartingId, False)
+            utils.start_thread(self.library.KodiStartSync, (Firstrun,))
+            self.Views.update_nodes()
             xbmc.log(f"EMBY.emby.emby: Connected to {self.ServerData['ServerName']}", xbmc.LOGINFO)
             return True
         finally:
@@ -142,9 +150,6 @@ class EmbyServer:
                 utils.EmbyServerOnlineCondition.notify_all()
 
             self.ShutdownInProgress = False
-
-        if utils.websocketenabled:
-            self.WebsocketMessageQueue.put("QUIT")
 
         self.http.stop()
 
@@ -334,27 +339,11 @@ class EmbyServer:
         if not self.EmbySession:
             xbmc.log(f"EMBY.emby.emby: No authenticated Emby session for {self.ServerData['ServerId']}", xbmc.LOGERROR)
 
-            if utils.websocketenabled:
-                self.WebsocketMessageQueue.put("QUIT")
-
             self.http.stop()
             return False
 
         if not self.ServerData['UserName']:
             self.ServerData['UserName'] = self.EmbySession[0]['UserName']
-
-        self.API.post_capabilities()
-
-        for AdditionalUserId in self.ServerData['AdditionalUsers']:
-            AddUser = True
-
-            for SessionAdditionalUser in self.EmbySession[0]['AdditionalUsers']:
-                if SessionAdditionalUser['UserId'] == AdditionalUserId:
-                    AddUser = False
-                    break
-
-            if AddUser:
-                self.API.session_add_user(self.EmbySession[0]['Id'], AdditionalUserId, True)
 
         return True
 

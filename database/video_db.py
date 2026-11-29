@@ -12,10 +12,41 @@ SeasonPlot = utils.DatabaseFiles["video-version"] >= 145
 
 class VideoDatabase:
     _UNCHANGED = object()
+    BULK_DROP_NATIVE_INDEXES = (
+        "ix_files",
+        "ix_uniqueid1",
+        "ix_uniqueid2",
+        "ix_rating",
+        "ix_episode_season_episode",
+        "ix_episode_bookmark",
+        "ix_episode_show1",
+        "ix_episode_show2",
+        "ix_actor_link_3",
+        "ix_director_link_3",
+        "ix_writer_link_3",
+    )
 
     def __init__(self, cursor):
         self.cursor = cursor
         self.common_db = common_db.CommonDatabase(cursor)
+
+    def _next_id(self, Table, Column):
+        NextIds = self.__dict__.setdefault("_NextIds", {})
+        Key = (Table, Column)
+        NextId = NextIds.get(Key)
+        if NextId is None:
+            self.cursor.execute(f"SELECT coalesce(max({Column}), 0) FROM {Table}")
+            NextId = self.cursor.fetchone()[0]
+        NextId += 1
+        NextIds[Key] = NextId
+        return NextId
+
+    def _invalidate_cache(self, CacheName):
+        Cache = self.__dict__.get(CacheName)
+        if Cache:
+            Cache.clear()
+        if CacheName == "_PathIds":
+            self._FreshPathTable = False
 
     def get_existing_similar_ids(self, KodiType, KodiIds):
         Table, Column = {"movie": ("movie", "idMovie"), "tvshow": ("tvshow", "idShow")}[KodiType]
@@ -24,9 +55,39 @@ class VideoDatabase:
         self.cursor.execute(f"SELECT {Column} FROM {Table} WHERE {Column} IN ({','.join('?' for _ in KodiIds)})", tuple(KodiIds))
         return {Row[0] for Row in self.cursor.fetchall()}
 
+    def drop_bulk_native_indexes(self):
+        if not self.__dict__.get("_FreshPathTable"):
+            return
+        try:
+            Dropped = self.__dict__.setdefault("_DroppedNativeIndexes", {})
+            Placeholders = ",".join("?" for _ in self.BULK_DROP_NATIVE_INDEXES)
+            self.cursor.execute(
+                f"SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL AND name IN ({Placeholders})",
+                self.BULK_DROP_NATIVE_INDEXES,
+            )
+            for Name, Sql in self.cursor.fetchall():
+                if Sql.lstrip().upper().startswith("CREATE UNIQUE"):
+                    continue
+                self.cursor.execute(f"DROP INDEX IF EXISTS {Name}")
+                Dropped[Name] = Sql
+        except Exception as Error:
+            xbmc.log(f"EMBY.database.video_db: Database drop native index error: {Error}", xbmc.LOGERROR)
+
+    def restore_native_indexes(self, Names=None):
+        Dropped = self.__dict__.get("_DroppedNativeIndexes")
+        if not Dropped:
+            return
+        Targets = tuple(Names) if Names else tuple(Dropped)
+        for Name in Targets:
+            Sql = Dropped.get(Name)
+            if Sql:
+                self.cursor.execute(Sql)
+                Dropped.pop(Name, None)
+
     def add_Index(self):
         try: # xbox issue
             SchemaVersion = self.cursor.execute("PRAGMA schema_version").fetchone()[0]
+            self.restore_native_indexes()
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_strFilename on files (strFilename)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_dateAdded on files (dateAdded)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_lastPlayed on files (lastPlayed)")
@@ -39,8 +100,13 @@ class VideoDatabase:
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_genre_link_genre_id_media_id_media_type ON genre_link(genre_id, media_id, media_type)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_movie_idSet on movie (idSet)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_videoversion_media_type on videoversion (media_type)")
+            self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_videoversiontype_name_itemType ON videoversiontype(name, itemType)")
             if self.cursor.execute("PRAGMA schema_version").fetchone()[0] != SchemaVersion:
-                self.cursor.execute("ANALYZE")
+                AnalyzeBulkIndexes = getattr(self, "_AnalyzeBulkIndexes", None)
+                if AnalyzeBulkIndexes is None:
+                    self.cursor.execute("ANALYZE")
+                else:
+                    AnalyzeBulkIndexes(self.cursor)
                 self.cursor.connection.commit()
                 self.cursor.execute("BEGIN IMMEDIATE TRANSACTION")
         except Exception as Error:
@@ -60,9 +126,6 @@ class VideoDatabase:
             self.cursor.execute("DROP INDEX IF EXISTS idx_genre_link_genre_id_media_id_media_type")
             self.cursor.execute("DROP INDEX IF EXISTS idx_movie_idSet")
             self.cursor.execute("DROP INDEX IF EXISTS idx_videoversion_media_type")
-            self.cursor.execute("ANALYZE")
-            self.cursor.connection.commit()
-            self.cursor.execute("BEGIN IMMEDIATE TRANSACTION")
         except Exception as Error:
             xbmc.log(f"EMBY.database.video_db: Database delete index error: {Error}", xbmc.LOGERROR)
 
@@ -218,10 +281,11 @@ class VideoDatabase:
         self.cursor.execute("INSERT OR IGNORE INTO videoversion(idFile, idMedia, media_type, itemType, idType) VALUES (?, ?, ?, ?, ?)", (KodiFileId, KodiItemId, KodiType, VideoversionTypes[ContentType], VideoVersionTypeId))
 
     def update_movie(self, KodiItemId, KodiFileId, Name, Overview, ShortOverview, Tagline, RatingId, Writers, Poster, Unique, SortName, RunTimeTicks, OfficialRating, Genre, Directors, OriginalTitle, Studio, Trailer, KodiFanart, ProductionLocation, PremiereDate, idSet, Filename, KodiStackedFilename, DateCreated, VersionName, KodiPathId, Path, KodiFullPath, PreserveVersions=False):
-        self.cursor.execute("UPDATE movie SET c00 = ?, c01 = ?, c02 = ?, c03 = ?, c05 = ?, c06 = ?, c08 = ?, c09 = ?, c10 = ?, c11 = ?, c12 = ?, c14 = ?, c15 = ?, c16 = ?, c18 = ?, c19 = ?, c20 = ?, c21 = ?, c22 = CASE WHEN ? THEN c22 ELSE ? END, c23 = CASE WHEN ? THEN c23 ELSE ? END, premiered = ?, idSet = CASE WHEN ? THEN idSet ELSE ? END WHERE idMovie = ?", (Name, Overview, ShortOverview, Tagline, RatingId, Writers, Poster, Unique, SortName, RunTimeTicks, OfficialRating, Genre, Directors, OriginalTitle, Studio, Trailer, KodiFanart, ProductionLocation, PreserveVersions, KodiFullPath, PreserveVersions, KodiPathId, PremiereDate, PreserveVersions, idSet, KodiItemId))
+        self.cursor.execute("UPDATE movie SET c00 = ?, c01 = ?, c02 = ?, c03 = ?, c05 = ?, c06 = ?, c08 = ?, c09 = ?, c10 = ?, c11 = ?, c12 = ?, c14 = ?, c15 = ?, c16 = ?, c18 = ?, c19 = ?, c20 = ?, c21 = ?, c22 = CASE WHEN ? THEN c22 ELSE ? END, c23 = CASE WHEN ? THEN c23 ELSE ? END, premiered = ?, idSet = CASE WHEN ? THEN idSet ELSE COALESCE(?, (SELECT sets.idSet FROM sets WHERE sets.idSet = movie.idSet)) END WHERE idMovie = ?", (Name, Overview, ShortOverview, Tagline, RatingId, Writers, Poster, Unique, SortName, RunTimeTicks, OfficialRating, Genre, Directors, OriginalTitle, Studio, Trailer, KodiFanart, ProductionLocation, PreserveVersions, KodiFullPath, PreserveVersions, KodiPathId, PremiereDate, PreserveVersions, idSet, KodiItemId))
         self.update_file(KodiFileId, DateCreated, Filename, KodiStackedFilename)
         self.cursor.execute("DELETE FROM movielinktvshow WHERE idMovie = ?", (KodiItemId,))
         self.cursor.execute("UPDATE path SET strPath = ? WHERE idPath = ?", (Path, KodiPathId))
+        self._invalidate_cache("_PathIds")
 
         # update videoversions
         VideoVersionTypeId = self.get_add_videoversiontype(VersionName, "regular")
@@ -271,6 +335,7 @@ class VideoDatabase:
     def update_movie_version(self, KodiItemId, KodiFileId, KodiPathId, Path, Filename, DateCreated, KodiStackedFilename, VersionName):
         self.update_file(KodiFileId, DateCreated, Filename, KodiStackedFilename)
         self.cursor.execute("UPDATE path SET strPath = ? WHERE idPath = ?", (Path, KodiPathId))
+        self._invalidate_cache("_PathIds")
         VideoVersionTypeId = self.get_add_videoversiontype(VersionName, "regular")
         self.cursor.execute("UPDATE videoversion SET idType = ? WHERE idFile = ? AND idMedia = ? AND media_type = ? AND itemType = ?", (VideoVersionTypeId, KodiFileId, KodiItemId, "movie", VideoversionTypes["regular"]))
 
@@ -279,10 +344,10 @@ class VideoDatabase:
 
 
     def create_movie_entry(self):
-        self.cursor.execute("SELECT coalesce(max(idMovie), 0) FROM movie")
-        return self.cursor.fetchone()[0] + 1
+        return self._next_id("movie", "idMovie")
 
     def delete_movie(self, KodiItemId, KodiFileId):
+        self.restore_native_indexes(("ix_uniqueid1", "ix_rating"))
         self.cursor.execute("DELETE FROM movie WHERE idMovie = ?", (KodiItemId,))
         self.cursor.execute("DELETE FROM files WHERE idFile = ?", (KodiFileId,))
         self.cursor.execute("DELETE FROM movielinktvshow WHERE idMovie = ?", (KodiItemId,))
@@ -366,12 +431,13 @@ class VideoDatabase:
 
         self.update_file(KodiFileId, DateCreated, Filename, KodiStackedFilename)
         self.cursor.execute("UPDATE path SET strPath = ? WHERE idPath = ?", (Path, KodiPathId))
+        self._invalidate_cache("_PathIds")
 
     def create_entry_musicvideos(self):
-        self.cursor.execute("SELECT coalesce(max(idMVideo), 0) FROM musicvideo")
-        return self.cursor.fetchone()[0] + 1
+        return self._next_id("musicvideo", "idMVideo")
 
     def delete_musicvideos(self, KodiItemId, KodiFileId):
+        self.restore_native_indexes(("ix_uniqueid1",))
         self.cursor.execute("DELETE FROM bookmark WHERE idFile = ?", (KodiFileId,))
         self.cursor.execute("DELETE FROM files WHERE idFile = ?", (KodiFileId,))
         self.cursor.execute("DELETE FROM musicvideo WHERE idMVideo = ?", (KodiItemId,))
@@ -404,13 +470,13 @@ class VideoDatabase:
     def update_tvshow(self, TVShowName, c01, c02, c04, c05, c06, c08, c09, c11, c12, c13, c14, TVShowSortName, duration, KodiShowId, Trailer, KodiPathId, Path):
         self.cursor.execute("UPDATE tvshow SET c00 = ?, c01 = ?, c02 = ?, c04 = ?, c05 = ?, c06 = ?, c08 = ?, c09 = ?, c11 = ?, c12 = ?, c13 = ?, c14 = ?, c15 = ?, duration = ?, c16 = ? WHERE idShow = ?", (TVShowName, c01, c02, c04, c05, c06, c08, c09, c11, c12, c13, c14, TVShowSortName, duration, Trailer, KodiShowId))
         self.cursor.execute("UPDATE path SET strPath = ? WHERE idPath = ?", (Path, KodiPathId))
+        self._invalidate_cache("_PathIds")
 
     def add_tvshow(self, KodiShowId, c00, c01, c02, c04, c05, c06, c08, c09, c11, c12, c13, c14, c15, duration, Trailer):
         self.cursor.execute("INSERT INTO tvshow(idShow, c00, c01, c02, c04, c05, c06, c08, c09, c11, c12, c13, c14, c15, duration, c16) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (KodiShowId, c00, c01, c02, c04, c05, c06, c08, c09, c11, c12, c13, c14, c15, duration, Trailer))
 
     def create_entry_tvshow(self):
-        self.cursor.execute("SELECT coalesce(max(idShow), 0) FROM tvshow")
-        return self.cursor.fetchone()[0] + 1
+        return self._next_id("tvshow", "idShow")
 
     def delete_tvshow(self, KodiShowId, KodiPathId):
         SubcontentKodiIds = ()
@@ -423,12 +489,14 @@ class VideoDatabase:
             SubcontentKodiIds += ((SeasonData[0], "Season"),)
             SubcontentKodiIds += self.delete_season(SeasonData[0])
 
+        self.restore_native_indexes(("ix_uniqueid1", "ix_uniqueid2", "ix_rating"))
         self.cursor.execute("DELETE FROM tvshowlinkpath WHERE idShow = ?", (KodiShowId,))
         self.cursor.execute("DELETE FROM movielinktvshow WHERE idShow = ?", (KodiShowId,))
         self.cursor.execute("DELETE FROM uniqueid WHERE media_id = ? AND media_type = ?", (KodiShowId, "tvshow"))
         self.cursor.execute("DELETE FROM rating WHERE media_id = ? AND media_type = ?", (KodiShowId, "tvshow"))
         self.cursor.execute("DELETE FROM tvshow WHERE idShow = ?", (KodiShowId,))
         self.cursor.execute("DELETE FROM path WHERE idPath = ?", (KodiPathId,))
+        self._invalidate_cache("_PathIds")
         return SubcontentKodiIds
 
     def add_link_tvshow(self, KodiShowId, idPath):
@@ -580,8 +648,7 @@ class VideoDatabase:
             self.cursor.execute("UPDATE seasons SET idShow = ?, season = ?, name = ? WHERE idSeason = ?", (KodiShowId, SeasonNumber, SeasonName, KodiSeasonId))
 
     def create_entry_season(self):
-        self.cursor.execute("SELECT coalesce(max(idSeason), 0) FROM seasons")
-        return self.cursor.fetchone()[0] + 1
+        return self._next_id("seasons", "idSeason")
 
     def delete_season(self, KodiSeasonId):
         # Delete Season and subcontent
@@ -663,12 +730,13 @@ class VideoDatabase:
         self.cursor.execute("UPDATE episode SET idFile = ?, c00 = ?, c01 = ?, c03 = ?, c04 = ?, c05 = ?, c06 = ?, c09 = ?, c10 = ?, c12 = ?, c13 = ?, c14 = ?, c15 = ?, c16 = ?, c18 = ?, c19 = ?, c20 = ?, idShow = ?, idSeason = ? WHERE idEpisode = ?", (KodiFileId, Name, Overview, RatingId, Writers, PremiereDate, Poster, RunTimeTicks, Directors, ParentIndexNumber, IndexNumber, OriginalTitle, SortParentIndexNumber, SortIndexNumber, KodiFullPath, KodiPathId, Unique, KodiShowId, KodiSeasonId, KodiItemId))
         self.update_file(KodiFileId, DateCreated, Filename, KodiStackedFilename)
         self.cursor.execute("UPDATE path SET strPath = ? WHERE idPath = ?", (Path, KodiPathId))
+        self._invalidate_cache("_PathIds")
 
     def create_entry_episode(self):
-        self.cursor.execute("SELECT coalesce(max(idEpisode), 0) FROM episode")
-        return self.cursor.fetchone()[0] + 1
+        return self._next_id("episode", "idEpisode")
 
     def delete_episode(self, KodiItemId, KodiFileId):
+        self.restore_native_indexes(("ix_uniqueid1", "ix_uniqueid2", "ix_rating"))
         self.cursor.execute("DELETE FROM uniqueid WHERE media_id = ? AND media_type = ?", (KodiItemId, "episode"))
         self.cursor.execute("DELETE FROM art WHERE media_id = ? AND media_type = ?", (KodiItemId, "episode"))
         self.cursor.execute("DELETE FROM streamdetails WHERE idFile = ?", (KodiFileId,))
@@ -706,8 +774,7 @@ class VideoDatabase:
 
     # boxsets
     def add_boxset(self, strSet, strOverview):
-        self.cursor.execute("SELECT coalesce(max(idSet), 0) FROM sets")
-        set_id =  self.cursor.fetchone()[0] + 1
+        set_id = self._next_id("sets", "idSet")
 
         if utils.DatabaseFiles["video-version"] >= 144:
             self.cursor.execute("INSERT INTO sets(idSet, strSet, strOverview, strOriginalSet) VALUES (?, ?, ?, ?)", (set_id, strSet, strOverview, strSet))
@@ -725,10 +792,11 @@ class VideoDatabase:
     def set_boxset(self, idSet, idMovie):
         self.cursor.execute("UPDATE movie SET idSet = ? WHERE idMovie = ?", (idSet, idMovie))
 
-    def remove_from_boxset(self, idMovie):
-        self.cursor.execute("UPDATE movie SET idSet = NULL WHERE idMovie = ?", (idMovie,))
+    def remove_from_boxset(self, idSet, idMovie):
+        self.cursor.execute("UPDATE movie SET idSet = NULL WHERE idSet = ? AND idMovie = ?", (idSet, idMovie))
 
     def delete_boxset(self, idSet):
+        self.cursor.execute("UPDATE movie SET idSet = NULL WHERE idSet = ?", (idSet,))
         self.cursor.execute("DELETE FROM sets WHERE idSet = ?", (idSet,))
 
     # file
@@ -751,20 +819,29 @@ class VideoDatabase:
         self.cursor.execute("UPDATE files SET idPath = ? WHERE idFile = ?", (KodiPathId, KodiFileId))
 
     def create_entry_file(self):
-        self.cursor.execute("SELECT coalesce(max(idFile), 0) FROM files")
-        return self.cursor.fetchone()[0] + 1
+        return self._next_id("files", "idFile")
 
     # video versions
     def get_add_videoversiontype(self, VersionName, ContentType):
-        self.cursor.execute("SELECT id FROM videoversiontype WHERE name = ? AND itemType = ?", (VersionName, VideoversionTypes[ContentType]))
+        ItemType = VideoversionTypes[ContentType]
+        Cache = self.__dict__.setdefault("_VersionTypeIds", {})
+        Key = (VersionName, ItemType)
+        Cached = Cache.get(Key)
+        if Cached is not None:
+            return Cached
+
+        self.cursor.execute("SELECT id FROM videoversiontype WHERE name = ? AND itemType = ?", (VersionName, ItemType))
         Data = self.cursor.fetchone()
 
         if Data:
-            return Data[0]
+            VideoVersionTypeId = Data[0]
+        else:
+            VideoVersionTypeId = self._next_id("videoversiontype", "id")
+            self.cursor.execute("INSERT OR REPLACE INTO videoversiontype(id, name, owner, itemType) VALUES (?, ?, ?, ?)", (VideoVersionTypeId, VersionName, 0, ItemType))
 
-        self.cursor.execute("SELECT coalesce(max(id), 0) FROM videoversiontype")
-        VideoVersionTypeId = self.cursor.fetchone()[0] + 1
-        self.cursor.execute("INSERT OR REPLACE INTO videoversiontype(id, name, owner, itemType) VALUES (?, ?, ?, ?)", (VideoVersionTypeId, VersionName, 0, VideoversionTypes[ContentType]))
+        if len(Cache) >= 32768:
+            Cache.clear()
+        Cache[Key] = VideoVersionTypeId
         return VideoVersionTypeId
 
     def delete_videoversion_by_KodiId_notKodiFileId_KodiType(self, KodiItemId, KodiFileId, KodiType):
@@ -786,7 +863,7 @@ class VideoDatabase:
         return self.cursor.fetchall()
 
     def can_update_startup_userdata(self, EmbyType, KodiItemId, KodiFileId,
-                                    HasResume, HasRuntime):
+                                    HasResume, HasRuntime, DeletionSyncComplete=True):
         # Missing associations or a changed Blu-ray playlist need a detail update.
         # Otherwise the queue can apply a known duration without reloading the movie.
         if EmbyType == "Movie":
@@ -804,6 +881,9 @@ class VideoDatabase:
             LEFT JOIN bookmark ON bookmark.idFile = files.idFile AND bookmark.type = 1
         """, (KodiItemId,))
         Files = self.cursor.fetchall()
+        if not DeletionSyncComplete and EmbyType == "Movie" and len({FileId for FileId, _, _ in Files}) > 1:
+            return False
+
         NeedsVersionDetails = HasResume and not HasRuntime and len(Files) > 1
         return (any(FileId == KodiFileId for FileId, _, _ in Files)
                 and all(Path and (len(Files) == 1 or not Path.startswith('bluray://'))
@@ -840,8 +920,7 @@ class VideoDatabase:
 
     # people
     def add_person(self, PersonName, ArtUrl):
-        self.cursor.execute("SELECT coalesce(max(actor_id), 0) FROM actor")
-        PersonId = self.cursor.fetchone()[0] + 1
+        PersonId = self._next_id("actor", "actor_id")
         PersonNameMod = PersonName
 
         while True:
@@ -855,6 +934,39 @@ class VideoDatabase:
                 return -1
 
         return PersonId
+
+    def add_people(self, PeopleRows):
+        if not PeopleRows:
+            return []
+
+        BaseRows = [(self._next_id("actor", "actor_id"), PersonName, ArtUrl) for PersonName, ArtUrl in PeopleRows]
+        self.cursor.executemany("INSERT OR IGNORE INTO actor(actor_id, name, art_urls) VALUES (?, ?, ?)", BaseRows)
+        if self.cursor.rowcount == len(BaseRows):
+            return [PersonId for PersonId, _, _ in BaseRows]
+
+        FirstId = BaseRows[0][0]
+        LastId = BaseRows[-1][0]
+        self.cursor.execute("SELECT actor_id FROM actor WHERE actor_id >= ? AND actor_id <= ?", (FirstId, LastId))
+        Inserted = {Row[0] for Row in self.cursor.fetchall()}
+
+        ResultIds = []
+        for PersonId, PersonName, ArtUrl in BaseRows:
+            if PersonId in Inserted:
+                ResultIds.append(PersonId)
+                continue
+
+            PersonNameMod = PersonName + " "
+            AssignedId = -1
+            while len(PersonNameMod) < 255:
+                try:
+                    self.cursor.execute("INSERT INTO actor(actor_id, name, art_urls) VALUES (?, ?, ?)", (PersonId, PersonNameMod, ArtUrl))
+                    AssignedId = PersonId
+                    break
+                except Exception:
+                    PersonNameMod += " "
+            ResultIds.append(AssignedId)
+
+        return ResultIds
 
     def update_person(self, PersonId, PersonName, ArtUrl):
         PersonNameMod = PersonName
@@ -945,14 +1057,17 @@ class VideoDatabase:
         self.cursor.execute("DELETE FROM writer_link WHERE actor_id = ?", (ActorId,))
         self.cursor.execute("DELETE FROM actor WHERE actor_id = ?", (ActorId,))
 
-    def add_director_link(self, ActorId, MediaId, MediaType):
-        self.cursor.execute("INSERT OR REPLACE INTO director_link(actor_id, media_id, media_type) VALUES (?, ?, ?)", (ActorId, MediaId, MediaType))
+    def add_director_links(self, Rows):
+        self.cursor.executemany("INSERT OR REPLACE INTO director_link(actor_id, media_id, media_type) VALUES (?, ?, ?)", Rows)
 
-    def add_writer_link(self, ActorId, MediaId, MediaType):
-        self.cursor.execute("INSERT OR REPLACE INTO writer_link(actor_id, media_id, media_type) VALUES (?, ?, ?)", (ActorId, MediaId, MediaType))
+    def add_writer_links(self, Rows):
+        self.cursor.executemany("INSERT OR REPLACE INTO writer_link(actor_id, media_id, media_type) VALUES (?, ?, ?)", Rows)
 
     def add_actor_link(self, ActorId, MediaId, MediaType, Role, Order):
         self.cursor.execute("INSERT OR REPLACE INTO actor_link(actor_id, media_id, media_type, role, cast_order) VALUES (?, ?, ?, ?, ?)", (ActorId, MediaId, MediaType, Role, Order))
+
+    def add_actor_links(self, Rows):
+        self.cursor.executemany("INSERT OR REPLACE INTO actor_link(actor_id, media_id, media_type, role, cast_order) VALUES (?, ?, ?, ?, ?)", Rows)
 
     def get_people_artwork(self, KodiItemId, ContentType):
         People = ()
@@ -981,12 +1096,12 @@ class VideoDatabase:
     def add_missing_streams(self, KodiFileId, MediaSource):
         self.cursor.execute("SELECT EXISTS(SELECT 1 FROM streamdetails WHERE idFile = ?)", (KodiFileId,))
         if not self.cursor.fetchone()[0]:
-            self.add_streams(KodiFileId, MediaSource['KodiStreams']['Video'], MediaSource['KodiStreams']['Audio'], MediaSource['KodiStreams']['Subtitle'], MediaSource['KodiRunTimeTicks'])
+            self.add_streams(KodiFileId, MediaSource['KodiStreams']['Video'], MediaSource['KodiStreams']['Audio'], MediaSource['KodiStreams']['Subtitle'], MediaSource['KodiRunTimeTicks'], DeleteExisting=False)
 
     def delete_streams(self, KodiFileId):
         self.cursor.execute("DELETE FROM streamdetails WHERE idFile = ?", (KodiFileId,))
 
-    def add_streams(self, KodiFileId, videostream, audiostream, subtitlestream, runtime):
+    def add_streams(self, KodiFileId, videostream, audiostream, subtitlestream, runtime, Compare=False, DeleteExisting=True):
         #FLAG_NONE = 0x0000
         #FLAG_DEFAULT = 0x0001
         #FLAG_DUB = 0x0002
@@ -1063,19 +1178,24 @@ class VideoDatabase:
                 if track['external'] == "0":
                     SQLData.append((KodiFileId, 2, None, None, None, None, None, None, None, None, None, None, None, track['language']))
 
-        if SQLData:
-            self.cursor.execute("DELETE FROM streamdetails WHERE idFile = ?", (KodiFileId,))
+        if not SQLData:
+            return
 
-            if utils.DatabaseFiles["video-version"] >= 149:
-                self.cursor.executemany("INSERT INTO streamdetails(idFile, iStreamType, strVideoCodec, fVideoAspect, iVideoWidth, iVideoHeight, iVideoDuration, strStereoMode, strVideoLanguage, strHdrType, strAudioCodec, iAudioChannels, strAudioLanguage, strSubtitleLanguage, strHdrDetail, iSource, iVersion, iFlags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", SQLData)
-            elif utils.DatabaseFiles["video-version"] >= 148:
-                self.cursor.executemany("INSERT INTO streamdetails(idFile, iStreamType, strVideoCodec, fVideoAspect, iVideoWidth, iVideoHeight, iVideoDuration, strStereoMode, strVideoLanguage, strHdrType, strAudioCodec, iAudioChannels, strAudioLanguage, strSubtitleLanguage, strHdrDetail, iSource, iVersion) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", SQLData)
-            elif utils.DatabaseFiles["video-version"] >= 144:
-                self.cursor.executemany("INSERT INTO streamdetails(idFile, iStreamType, strVideoCodec, fVideoAspect, iVideoWidth, iVideoHeight, iVideoDuration, strStereoMode, strVideoLanguage, strHdrType, strAudioCodec, iAudioChannels, strAudioLanguage, strSubtitleLanguage, strHdrDetail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", SQLData)
-            else:
-                self.cursor.executemany("INSERT INTO streamdetails(idFile, iStreamType, strVideoCodec, fVideoAspect, iVideoWidth, iVideoHeight, iVideoDuration, strStereoMode, strVideoLanguage, strHdrType, strAudioCodec, iAudioChannels, strAudioLanguage, strSubtitleLanguage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", SQLData)
-
-        del SQLData
+        Columns = "idFile, iStreamType, strVideoCodec, fVideoAspect, iVideoWidth, iVideoHeight, iVideoDuration, strStereoMode, strVideoLanguage, strHdrType, strAudioCodec, iAudioChannels, strAudioLanguage, strSubtitleLanguage"
+        if utils.DatabaseFiles["video-version"] >= 144:
+            Columns += ", strHdrDetail"
+        if utils.DatabaseFiles["video-version"] >= 148:
+            Columns += ", iSource, iVersion"
+        if utils.DatabaseFiles["video-version"] >= 149:
+            Columns += ", iFlags"
+        if Compare:
+            Previous = self.cursor.execute(f"SELECT {Columns} FROM streamdetails WHERE idFile = ? ORDER BY rowid", (KodiFileId,)).fetchall()
+            if Previous == SQLData:
+                return
+        Placeholders = ", ".join("?" for _ in SQLData[0])
+        if DeleteExisting or Compare:
+            self.delete_streams(KodiFileId)
+        self.cursor.executemany(f"INSERT INTO streamdetails({Columns}) VALUES ({Placeholders})", SQLData)
 
     # stacked times
     def delete_stacktimes(self, KodiFileId):
@@ -1086,21 +1206,28 @@ class VideoDatabase:
 
     # tags
     def get_add_tag(self, TagName):
+        Cache = self.__dict__.setdefault("_TagIds", {})
+        Cached = Cache.get(TagName)
+        if Cached is not None:
+            return Cached
+
         self.cursor.execute("SELECT tag_id FROM tag WHERE name = ?", (TagName,))
         Data = self.cursor.fetchone()
 
         if Data:
-            return Data[0]
+            TagId = Data[0]
+        else:
+            TagId = self._next_id("tag", "tag_id")
+            self.cursor.execute("INSERT OR REPLACE INTO tag(tag_id, name) VALUES (?, ?)", (TagId, TagName))
 
-        self.cursor.execute("SELECT coalesce(max(tag_id), 0) FROM tag")
-        TagId = self.cursor.fetchone()[0] + 1
-        self.cursor.execute("INSERT OR REPLACE INTO tag(tag_id, name) VALUES (?, ?)", (TagId, TagName))
+        Cache[TagName] = TagId
         return TagId
 
     def update_tag(self, TagName, TagId):
         while True:
             try:
                 self.cursor.execute("UPDATE tag SET name = ? WHERE tag_id = ?", (TagName, TagId))
+                self._invalidate_cache("_TagIds")
                 break
             except Exception:
                 TagName += " "
@@ -1111,15 +1238,17 @@ class VideoDatabase:
     def add_tag_link(self, TagId, MediaId, MediaType):
         self.cursor.execute("INSERT OR REPLACE INTO tag_link(tag_id, media_id, media_type) VALUES (?, ?, ?)", (TagId, MediaId, MediaType))
 
-    def delete_library_links_tags(self, MediaId, MediaType, LibraryName):
-        self.cursor.execute("SELECT tag_id FROM tag WHERE name = ?", (f"{LibraryName} (Library)",))
-        TagId = self.cursor.fetchone()
+    def add_tag_links(self, Rows):
+        self.cursor.executemany("INSERT OR REPLACE INTO tag_link(tag_id, media_id, media_type) VALUES (?, ?, ?)", Rows)
 
+    def delete_library_links_tags(self, MediaId, MediaType, TagId):
         if TagId:
-            self.cursor.execute("DELETE FROM tag_link WHERE tag_id = ? AND media_id = ? AND media_type = ?", (TagId[0], MediaId, MediaType))
+            self.cursor.execute("DELETE FROM tag_link WHERE tag_id = ? AND media_id = ? AND media_type = ?", (TagId, MediaId, MediaType))
 
     def delete_links_tags(self, MediaId, MediaType, KodiLibraryTagIds, All):
-        if KodiLibraryTagIds:
+        if All:
+            self.cursor.execute("DELETE FROM tag_link WHERE media_id = ? AND media_type = ?", (MediaId, MediaType))
+        elif KodiLibraryTagIds:
             KodiLibraryTagIdsArray = ()
 
             for KodiLibraryTagId in KodiLibraryTagIds:
@@ -1127,8 +1256,6 @@ class VideoDatabase:
 
             Param = ",".join(len(KodiLibraryTagIdsArray) * ["?"]  )
             self.cursor.execute(f"DELETE FROM tag_link WHERE media_id = ? AND media_type = ? AND tag_id NOT IN ({Param})", (MediaId, MediaType) + KodiLibraryTagIdsArray)
-        elif All:
-            self.cursor.execute("DELETE FROM tag_link WHERE media_id = ? AND media_type = ?", (MediaId, MediaType))
         else: # Keep favorites tag
             self.cursor.execute("SELECT tag_id FROM tag_link WHERE media_id = ? AND media_type = ?", (MediaId, MediaType))
             TagIds = self.cursor.fetchall()
@@ -1150,6 +1277,7 @@ class VideoDatabase:
 
         self.cursor.execute("DELETE FROM tag WHERE tag_id = ?", (TagId,))
         self.cursor.execute("DELETE FROM tag_link WHERE tag_id = ?", (TagId,))
+        self._invalidate_cache("_TagIds")
         return TagName
 
     def add_link_tag(self, TagId, KodiItemId, KodiType):
@@ -1161,15 +1289,7 @@ class VideoDatabase:
         else:
             TagName = f"{KodiType[:1].upper() + KodiType[1:]}s (Favorites)"
 
-        self.cursor.execute("SELECT tag_id FROM tag WHERE name = ?", (TagName,))
-        Data = self.cursor.fetchone()
-
-        if Data:
-            TagId = Data[0]
-        else:
-            self.cursor.execute("SELECT coalesce(max(tag_id), 0) FROM tag")
-            TagId = self.cursor.fetchone()[0] + 1
-            self.cursor.execute("INSERT INTO tag(tag_id, name) VALUES (?, ?)", (TagId, TagName))
+        TagId = self.get_add_tag(TagName)
 
         if IsFavorite:
             self.add_link_tag(TagId, KodiItemId, KodiType)
@@ -1197,22 +1317,32 @@ class VideoDatabase:
         return Row[0] if Row else ""
 
     def get_add_genre(self, GenreName):
+        Cache = self.__dict__.setdefault("_GenreIds", {})
+        Cached = Cache.get(GenreName)
+        if Cached is not None:
+            return Cached
+
         self.cursor.execute("SELECT genre_id FROM genre WHERE name = ?", (GenreName,))
         Data = self.cursor.fetchone()
 
         if Data:
-            return Data[0]
+            GenreId = Data[0]
+        else:
+            GenreId = self._next_id("genre", "genre_id")
+            self.cursor.execute("INSERT INTO genre(genre_id, name) VALUES (?, ?)", (GenreId, GenreName))
 
-        self.cursor.execute("SELECT coalesce(max(genre_id), 0) FROM genre")
-        GenreId = self.cursor.fetchone()[0] + 1
-        self.cursor.execute("INSERT INTO genre(genre_id, name) VALUES (?, ?)", (GenreId, GenreName))
+        Cache[GenreName] = GenreId
         return GenreId
 
     def update_genre(self, GenreName, GenreId):
         self.cursor.execute("UPDATE OR IGNORE genre SET name = ? WHERE genre_id = ?", (GenreName, GenreId))
+        self._invalidate_cache("_GenreIds")
 
     def add_genre_link(self, GenreId, MediaId, MediaType):
         self.cursor.execute("INSERT OR REPLACE INTO genre_link(genre_id, media_id, media_type) VALUES (?, ?, ?)", (GenreId, MediaId, MediaType))
+
+    def add_genre_links(self, Rows):
+        self.cursor.executemany("INSERT OR REPLACE INTO genre_link(genre_id, media_id, media_type) VALUES (?, ?, ?)", Rows)
 
     def delete_links_genres(self, Media_id, media_type):
         self.cursor.execute("DELETE FROM genre_link WHERE media_id = ? AND media_type = ?", (Media_id, media_type))
@@ -1228,26 +1358,37 @@ class VideoDatabase:
 
         self.cursor.execute("DELETE FROM genre_link WHERE genre_id = ?", (GenreId,))
         self.cursor.execute("DELETE FROM genre WHERE genre_id = ?", (GenreId,))
+        self._invalidate_cache("_GenreIds")
         return GenreName
 
     # studios
     def get_add_studio(self, StudioName):
+        Cache = self.__dict__.setdefault("_StudioIds", {})
+        Cached = Cache.get(StudioName)
+        if Cached is not None:
+            return Cached
+
         self.cursor.execute("SELECT studio_id FROM studio WHERE name = ?", (StudioName,))
         Data = self.cursor.fetchone()
 
         if Data:
-            return Data[0]
+            StudioId = Data[0]
+        else:
+            StudioId = self._next_id("studio", "studio_id")
+            self.cursor.execute("INSERT OR REPLACE INTO studio(studio_id, name) VALUES (?, ?)", (StudioId, StudioName))
 
-        self.cursor.execute("SELECT coalesce(max(studio_id), 0) FROM studio")
-        StudioId = self.cursor.fetchone()[0] + 1
-        self.cursor.execute("INSERT OR REPLACE INTO studio(studio_id, name) VALUES (?, ?)", (StudioId, StudioName))
+        Cache[StudioName] = StudioId
         return StudioId
 
     def update_studio(self, StudioName, StudioId):
         self.cursor.execute("UPDATE OR IGNORE studio SET name = ? WHERE studio_id = ?", (StudioName, StudioId))
+        self._invalidate_cache("_StudioIds")
 
     def add_studio_link(self, GenreId, MediaId, MediaType):
         self.cursor.execute("INSERT OR REPLACE INTO studio_link(studio_id, media_id, media_type) VALUES (?, ?, ?)", (GenreId, MediaId, MediaType))
+
+    def add_studio_links(self, Rows):
+        self.cursor.executemany("INSERT OR REPLACE INTO studio_link(studio_id, media_id, media_type) VALUES (?, ?, ?)", Rows)
 
     def delete_links_studios(self, Media_id, media_type):
         self.cursor.execute("DELETE FROM studio_link WHERE media_id = ? AND media_type = ?", (Media_id, media_type))
@@ -1262,11 +1403,13 @@ class VideoDatabase:
 
         self.cursor.execute("DELETE FROM studio_link WHERE studio_id = ?", (StudioId,))
         self.cursor.execute("DELETE FROM studio WHERE studio_id = ?", (StudioId,))
+        self._invalidate_cache("_StudioIds")
         return StudioName
 
 
     # ratings
     def delete_ratings(self, Media_id, media_type, All=True):
+        self.restore_native_indexes(("ix_rating",))
         if All:
             self.cursor.execute("DELETE FROM rating WHERE media_id = ? AND media_type = ?", (Media_id, media_type))
         else:
@@ -1274,8 +1417,7 @@ class VideoDatabase:
 
     def add_ratings(self, KodiItemId, media_type, rating_type, Rating):
         if Rating:
-            self.cursor.execute("SELECT coalesce(max(rating_id), 0) FROM rating")
-            rating_id = self.cursor.fetchone()[0] + 1
+            rating_id = self._next_id("rating", "rating_id")
             self.cursor.execute("INSERT INTO rating(rating_id, media_id, media_type, rating_type, rating) VALUES (?, ?, ?, ?, ?)", (rating_id, KodiItemId, media_type, rating_type, Rating))
             return rating_id
 
@@ -1283,6 +1425,7 @@ class VideoDatabase:
 
     # uniqueid
     def delete_uniqueids(self, Media_id, media_type):
+        self.restore_native_indexes(("ix_uniqueid1", "ix_uniqueid2"))
         self.cursor.execute("DELETE FROM uniqueid WHERE media_id = ? AND media_type = ?", (Media_id, media_type))
 
     def add_uniqueids(self, KodiItemId, ProviderIds, MediaId, DefaulId):
@@ -1303,15 +1446,18 @@ class VideoDatabase:
             else:
                 SQLData.append((KodiItemId, MediaId, Value, Provider))
 
+        AllRows = []
         if SQLData1:
-            self.cursor.execute("SELECT coalesce(max(uniqueid_id), 0) FROM uniqueid")
-            UniqueId = self.cursor.fetchone()[0] + 1
-            self.cursor.execute("INSERT INTO uniqueid(uniqueid_id, media_id, media_type, value, type) VALUES (?, ?, ?, ?, ?)", (UniqueId,) + SQLData1)
+            UniqueId = self._next_id("uniqueid", "uniqueid_id")
+            AllRows.append((UniqueId,) + SQLData1)
         else:
             UniqueId = None
 
-        if SQLData:
-            self.cursor.executemany("INSERT INTO uniqueid(media_id, media_type, value, type) VALUES (?, ?, ?, ?)", SQLData)
+        for Row in SQLData:
+            AllRows.append((self._next_id("uniqueid", "uniqueid_id"),) + Row)
+
+        if AllRows:
+            self.cursor.executemany("INSERT INTO uniqueid(uniqueid_id, media_id, media_type, value, type) VALUES (?, ?, ?, ?, ?)", AllRows)
 
         del SQLData
         del SQLData1
@@ -1327,6 +1473,7 @@ class VideoDatabase:
         return TmdbIds
 
     def get_UniqueIds(self, KodiItemId, KodiType):
+        self.restore_native_indexes(("ix_uniqueid1", "ix_uniqueid2"))
         self.cursor.execute("SELECT type, value FROM uniqueid WHERE media_id = ? AND media_type = ?", (KodiItemId, KodiType))
         UniqueIdData = self.cursor.fetchall()
         UniqueIds = {}
@@ -1351,6 +1498,19 @@ class VideoDatabase:
             self.cursor.executemany("INSERT INTO bookmark(idFile, timeInSeconds, totalTimeInSeconds, thumbNailImage, player, type) VALUES (?, ?, ?, ?, ?, ?)", SQLData)
 
         del SQLData
+
+    def replace_synced_chapters(self, KodiFileId, Runtime, Chapters):
+        # Kodi stores manual bookmarks in type 0 too. Gen identifies its chapter
+        # thumbnails by their image provider prefix.
+        Predicate = """idFile = ? AND type = 0 AND
+            (thumbNailImage LIKE 'image://emby@%' OR thumbNailImage LIKE 'image://epg@%')"""
+        self.cursor.execute(f"SELECT timeInSeconds, totalTimeInSeconds, thumbNailImage FROM bookmark WHERE {Predicate}", (KodiFileId,))
+        Previous = self.cursor.fetchall()
+        Updated = [(Position, Runtime, Image) for Position, Image in Chapters.items()]
+        if len(Previous) == len(Updated) and set(Previous) == set(Updated):
+            return
+        self.cursor.execute(f"DELETE FROM bookmark WHERE {Predicate}", (KodiFileId,))
+        self.add_bookmarks(KodiFileId, Runtime, Chapters)
 
     def delete_movie_resume_bookmarks(self, KodiItemId):
         self.cursor.execute(
@@ -1413,18 +1573,23 @@ class VideoDatabase:
         self.cursor.execute("DELETE FROM country_link WHERE media_id = ? AND media_type = ?", (Media_id, media_type))
 
     def add_countries_and_links(self, ProductionLocations, media_id, media_type):
+        if not ProductionLocations:
+            return
+        Cache = self.__dict__.setdefault("_CountryIds", {})
         SQLData = []
 
         for CountryName in ProductionLocations:
-            self.cursor.execute("SELECT country_id FROM country WHERE name = ?", (CountryName,))
-            Data = self.cursor.fetchone()
+            CountryId = Cache.get(CountryName)
+            if CountryId is None:
+                self.cursor.execute("SELECT country_id FROM country WHERE name = ?", (CountryName,))
+                Data = self.cursor.fetchone()
 
-            if Data:
-                CountryId = Data[0]
-            else:
-                self.cursor.execute("SELECT coalesce(max(country_id), 0) FROM country")
-                CountryId = self.cursor.fetchone()[0] + 1
-                self.cursor.execute("INSERT INTO country(country_id, name) VALUES (?, ?)", (CountryId, CountryName))
+                if Data:
+                    CountryId = Data[0]
+                else:
+                    CountryId = self._next_id("country", "country_id")
+                    self.cursor.execute("INSERT INTO country(country_id, name) VALUES (?, ?)", (CountryId, CountryName))
+                Cache[CountryName] = CountryId
 
             SQLData.append((CountryId, media_id, media_type))
 
@@ -1457,21 +1622,69 @@ class VideoDatabase:
     # Path
     def delete_path(self, Path):
         self.cursor.execute("DELETE FROM path WHERE strPath = ?", (Path,))
+        self._invalidate_cache("_PathIds")
 
+
+    def enable_fresh_path_fastpath(self):
+        AddonPrefix = getattr(utils, "AddonModePath", "")
+        if not AddonPrefix:
+            self._FreshPathTable = False
+            return
+        DynamicPrefix = f"{AddonPrefix}dynamic/"
+        self.cursor.execute(
+            "SELECT 1 FROM path WHERE substr(strPath, 1, ?) = ? AND substr(strPath, 1, ?) != ? LIMIT 1",
+            (len(AddonPrefix), AddonPrefix, len(DynamicPrefix), DynamicPrefix),
+        )
+        self._FreshPathTable = self.cursor.fetchone() is None
+
+    @staticmethod
+    def _is_unique_addon_path(Path):
+        AddonPrefix = getattr(utils, "AddonModePath", "")
+        if not AddonPrefix or not Path or not Path.startswith(AddonPrefix):
+            return False
+        Base = Path.partition("|")[0]
+        if not Base.endswith("/"):
+            return False
+        Tail = Base[:-1].rsplit("/", 1)[-1]
+        Parts = Tail.split("-", 3)
+        return (len(Parts) >= 4
+                and Parts[0] in ("m", "e", "v", "M")
+                and Parts[1].isdigit() and Parts[1] != "0"
+                and Parts[2].isdigit() and Parts[2] != "0")
 
     def get_add_path(self, Path, MediaType, LinkId=None):
+        IsUniqueAddon = self._is_unique_addon_path(Path)
+        if IsUniqueAddon and self.__dict__.get("_FreshPathTable"):
+            KodiPathId = self._next_id("path", "idPath")
+
+            if MediaType:
+                self.cursor.execute("INSERT INTO path(idPath, strPath, strContent, strScraper, noUpdate, idParentPath) VALUES (?, ?, ?, ?, ?, ?)", (KodiPathId, Path, MediaType, 'metadata.local', 1, LinkId))
+            else:
+                self.cursor.execute("INSERT INTO path(idPath, strPath, strContent, strScraper, noUpdate, idParentPath) VALUES (?, ?, ?, ?, ?, ?)", (KodiPathId, Path, MediaType, None, 1, LinkId))
+
+            return KodiPathId
+
+        Cache = self.__dict__.setdefault("_PathIds", {})
+        if not IsUniqueAddon:
+            Cached = Cache.get(Path)
+            if Cached is not None:
+                return Cached
+
         self.cursor.execute("SELECT idPath FROM path WHERE strPath = ?", (Path,))
         Data = self.cursor.fetchone()
 
         if Data:
-            return Data[0]
-
-        self.cursor.execute("SELECT coalesce(max(idPath), 0) FROM path")
-        KodiPathId = self.cursor.fetchone()[0] + 1
-
-        if MediaType:
-            self.cursor.execute("INSERT INTO path(idPath, strPath, strContent, strScraper, noUpdate, idParentPath) VALUES (?, ?, ?, ?, ?, ?)", (KodiPathId, Path, MediaType, 'metadata.local', 1, LinkId))
+            KodiPathId = Data[0]
         else:
-            self.cursor.execute("INSERT INTO path(idPath, strPath, strContent, strScraper, noUpdate, idParentPath) VALUES (?, ?, ?, ?, ?, ?)", (KodiPathId, Path, MediaType, None, 1, LinkId))
+            KodiPathId = self._next_id("path", "idPath")
 
+            if MediaType:
+                self.cursor.execute("INSERT INTO path(idPath, strPath, strContent, strScraper, noUpdate, idParentPath) VALUES (?, ?, ?, ?, ?, ?)", (KodiPathId, Path, MediaType, 'metadata.local', 1, LinkId))
+            else:
+                self.cursor.execute("INSERT INTO path(idPath, strPath, strContent, strScraper, noUpdate, idParentPath) VALUES (?, ?, ?, ?, ?, ?)", (KodiPathId, Path, MediaType, None, 1, LinkId))
+
+        if not IsUniqueAddon:
+            if len(Cache) >= 32768:
+                Cache.clear()
+            Cache[Path] = KodiPathId
         return KodiPathId
