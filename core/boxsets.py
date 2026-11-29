@@ -17,17 +17,16 @@ class BoxSets:
         BoxSetKodiParentIds = ()
 
         # Query assigned content for collections
-        ContentsAssignedToBoxset = []
+        ContentsAssignedToBoxset = Item.pop('_BoxSetContents', None)
 
-        for ContentAssignedToBoxset in self.Library.API.get_Items(Item['Id'], ("Video", "Movie"), True, {'GroupItemsIntoCollections': True, "Fields": "PresentationUniqueKey"}, "", None, False):
-            ContentsAssignedToBoxset.append(ContentAssignedToBoxset)
+        if ContentsAssignedToBoxset is None:
+            ContentsAssignedToBoxset = list(self.Library.API.get_Items(Item['Id'], ("Movie,Video",), True, {'GroupItemsIntoCollections': True, "Fields": "PresentationUniqueKey"}, "", None, False))
 
 
         # Boxsets
         common.set_overview(Item)
 
         if Item['UpdateItem']:
-            self.SQLs["video"].common_db.delete_artwork(Item['KodiItemId'], "set")
             self.SQLs["video"].update_boxset(Item['Name'], Item['Overview'], Item['KodiItemId'])
         else:
             Item['KodiItemId'] = self.SQLs["video"].add_boxset(Item['Name'], Item['Overview'])
@@ -56,11 +55,14 @@ class BoxSets:
 
         # Delete remove content from boxsets
         for KodiContentId in CurrentBoxSetContent:
-            self.SQLs["video"].remove_from_boxset(KodiContentId)
+            self.SQLs["video"].remove_from_boxset(Item['KodiItemId'], KodiContentId)
 
         common.set_KodiArtwork(Item, self.Library.ServerData['ServerId'], False)
 
-        self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], Item['KodiItemId'], "set")
+        if Item['UpdateItem']:
+            self.SQLs["video"].common_db.replace_artwork(Item['KodiArtwork'], Item['KodiItemId'], "set")
+        else:
+            self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], Item['KodiItemId'], "set")
         Item['KodiParentId'] = ",".join(BoxSetKodiParentIds)
         self.SQLs["emby"].add_reference_boxset(Item['Id'], Item['LibraryId'], Item['KodiItemId'], Item['KodiParentId'])
 
@@ -86,9 +88,6 @@ class BoxSets:
         if Deleted:
             if not common.verify_KodiIds(Item, IncrementalSync, False):
                 return
-
-            for KodiParentId in self.SQLs["emby"].get_KodiParentIds(Item['Id'], "BoxSet"):
-                self.SQLs["video"].remove_from_boxset(KodiParentId)
 
             self.SQLs["video"].common_db.delete_artwork(Item['KodiItemId'], "set")
             self.set_favorite(False, Item)

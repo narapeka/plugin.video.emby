@@ -3,6 +3,7 @@ from helper import utils
 class CommonDatabase:
     def __init__(self, cursor):
         self.cursor = cursor
+        self.PendingArtworkDelete = set()
 
 
     # reset
@@ -52,28 +53,49 @@ class CommonDatabase:
 
     # artwork
     def delete_artwork(self, KodiId, KodiType):
-        with utils.SafeLock(utils.ArtworkDeleteLock):
-            self.cursor.execute("SELECT DISTINCT url FROM art WHERE media_id = ? AND media_type = ?", (KodiId, KodiType))
-            utils.ArtworkDelete.update(row[0] for row in self.cursor)
-
+        self.cursor.execute("SELECT DISTINCT url FROM art WHERE media_id = ? AND media_type = ? AND type != 'favourite'", (KodiId, KodiType))
+        self.PendingArtworkDelete.update(Url for Url, in self.cursor if Url)
         self.cursor.execute("DELETE FROM art WHERE media_id = ? AND media_type = ?", (KodiId, KodiType))
 
 
+    @staticmethod
+    def artwork_rows(KodiArtworks):
+        Rows = [(Name, Url) for Name, Url in KodiArtworks.items() if Name not in ("fanart", "favourite") and Url]
+        Rows.extend(KodiArtworks.get("fanart", {}).items())
+        return Rows
+
     def add_artwork(self, KodiArtworks, KodiId, KodiType):
-        SQLData = []
+        Rows = self.artwork_rows(KodiArtworks)
+        if Rows:
+            self.cursor.executemany("INSERT INTO art(media_id, media_type, type, url) VALUES (?, ?, ?, ?)",
+                                    ((KodiId, KodiType, Name, Url) for Name, Url in Rows))
 
-        for ArtworkId, ImagePath in list(KodiArtworks.items()):
-            if ArtworkId != "fanart":
-                if ImagePath:
-                    SQLData.append((KodiId, KodiType, ArtworkId, ImagePath))
-            else:
-                for ArtworkFanArtId, ImageFanArtPath in list(KodiArtworks['fanart'].items()):
-                    SQLData.append((KodiId, KodiType, ArtworkFanArtId, ImageFanArtPath))
+    def add_artwork_rows(self, Rows):
+        if Rows:
+            self.cursor.executemany("INSERT INTO art(media_id, media_type, type, url) VALUES (?, ?, ?, ?)", Rows)
 
-        if SQLData:
-            self.cursor.executemany("INSERT INTO art(media_id, media_type, type, url) VALUES (?, ?, ?, ?)", SQLData)
+    def replace_artwork(self, KodiArtworks, KodiId, KodiType):
+        Rows = self.artwork_rows(KodiArtworks)
+        self.cursor.execute("SELECT type, url FROM art WHERE media_id = ? AND media_type = ?", (KodiId, KodiType))
+        Previous = self.cursor.fetchall()
+        if len(Previous) == len(Rows) and set(Previous) == set(Rows):
+            return
 
-        del SQLData
+        self.cursor.execute("DELETE FROM art WHERE media_id = ? AND media_type = ?", (KodiId, KodiType))
+        if Rows:
+            self.cursor.executemany("INSERT INTO art(media_id, media_type, type, url) VALUES (?, ?, ?, ?)",
+                                    ((KodiId, KodiType, Name, Url) for Name, Url in Rows))
+
+        Obsolete = {Url for Name, Url in Previous if Name != "favourite" and Url} - {Url for _, Url in Rows}
+        self.PendingArtworkDelete.update(Obsolete)
+
+    def referenced_artwork(self, Urls):
+        # Kodi indexes art by media ID. Test all candidates in one pass over art.
+        self.cursor.execute("CREATE TEMP TABLE IF NOT EXISTS EmbyArtworkCandidates(url TEXT PRIMARY KEY) WITHOUT ROWID")
+        self.cursor.execute("DELETE FROM EmbyArtworkCandidates")
+        self.cursor.executemany("INSERT INTO EmbyArtworkCandidates VALUES (?)", ((Url,) for Url in Urls))
+        self.cursor.execute("SELECT DISTINCT url FROM art WHERE type != 'favourite' AND url IN (SELECT url FROM EmbyArtworkCandidates)")
+        return {Url for Url, in self.cursor}
 
     def get_artwork(self, KodiItemId, ContentType, PrefixKey):
         if not KodiItemId:

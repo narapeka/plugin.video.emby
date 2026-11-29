@@ -1,6 +1,7 @@
+import sqlite3
 import threading
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from helper import utils, queue, cache, copy, paging
 from database import dbio
@@ -36,7 +37,7 @@ class ItemQueryError(RuntimeError):
 class _ChangeItems:
     """Keep only startup sync inputs, not complete response objects."""
     def __init__(self, MediaType, Abort):
-        self.MediaType = MediaType.lower()
+        self.MediaTypes = frozenset(Type.lower() for Type in MediaType.split(","))
         self.Abort = Abort
         self.Items = []
 
@@ -48,7 +49,7 @@ class _ChangeItems:
             return
 
         for Item in Data:
-            if Item['Type'].lower() == self.MediaType:
+            if Item['Type'].lower() in self.MediaTypes:
                 Change = {'Id': Item['Id'], 'Type': Item['Type']}
 
                 if Item['Type'] in utils.FavoriteTypes:
@@ -72,10 +73,16 @@ class API:
         self.ProcessProgressCondition = threading.Condition(threading.Lock())
 
     def update_Progress(self, WorkerName, Value):
-        self.ProcessProgress[WorkerName] = Value
-
         with utils.SafeLock(self.ProcessProgressCondition):
+            self.ProcessProgress[WorkerName] = Value
             self.ProcessProgressCondition.notify_all()
+
+    def advance_Progress(self, WorkerName, Value):
+        with utils.SafeLock(self.ProcessProgressCondition):
+            Current = self.ProcessProgress.get(WorkerName)
+            if Current is not None and Current != -1 and Value > Current:
+                self.ProcessProgress[WorkerName] = Value
+                self.ProcessProgressCondition.notify_all()
 
 
     def get_Items_Ids(self, Ids, MediaTypes, Dynamic, Basic, ProcessProgressId, LibraryId, Extra, BusyFunction, UserData, Strict=False):
@@ -195,23 +202,25 @@ class API:
                 if LibraryId == "OneShot": # Items may exist
                     Payload = self.request_items(Request, Params, BusyFunction, Strict)
 
-                    if 'Items' in Payload:
-                        for Item in Payload['Items']:
-                            ItemsQueue.put(Item)
-                            CounterFound += 1
+                    if 'Items' in Payload and Payload['Items']:
+                        ItemsQueue.put(Payload['Items'])
+                        CounterFound += len(Payload['Items'])
 
                     Ids = []
                 elif LibraryId == "SingleId": # Items must exists
                     Payload = self.request_items(Request, Params, BusyFunction, Strict)
 
-                    if 'Items' in Payload:
-                        for Item in Payload['Items']:
-
-                            if Item['Id'] in Ids:
-                                del Ids[Ids.index(Item['Id'])]
-
-                            ItemsQueue.put(Item)
-                            CounterFound += 1
+                    if 'Items' in Payload and Payload['Items']:
+                        ReceivedIds = Counter(Item['Id'] for Item in Payload['Items'])
+                        Remaining = []
+                        for ItemId in Ids:
+                            if ReceivedIds[ItemId]:
+                                ReceivedIds[ItemId] -= 1
+                            else:
+                                Remaining.append(ItemId)
+                        Ids[:] = Remaining
+                        ItemsQueue.put(Payload['Items'])
+                        CounterFound += len(Payload['Items'])
                 elif LibraryId and LibraryId.lower() != "unknown": # Kodi start updates, Items must exists
                     Payload = self.request_items(Request, Params, BusyFunction, Strict)
 
@@ -227,8 +236,9 @@ class API:
                                 if isinstance(ItemId, str):
                                     ReceivedIds[ItemId] = ReceivedIds.get(ItemId, 0) + 1
 
-                                ItemsQueue.put(Item)
                                 CounterFound += 1
+                            if Payload['Items']:
+                                ItemsQueue.put(Payload['Items'])
                         finally:
                             if ReceivedIds:
                                 RemainingIds = []
@@ -245,49 +255,81 @@ class API:
 
                             del ReceivedIds
                 else: # realtime updates via websocket
+                    MatchedIds = Counter()
                     if SubContent: # Workaround: Subcontent does not always respect ParentId queries
+                        if self.LibrarySyncedContent and not any(MediaType in Types for Types in self.LibrarySyncedContent.values()):
+                            break
+
                         if not LibrarySyncedIds:
                             embydb = dbio.DBOpenRO(self.ServerData['ServerId'], "Realtimesync_Subcontent")
-                            LibrarySyncedIds = embydb.get_LibraryIds_by_EmbyIds(Ids)
-                            dbio.DBCloseRO(self.ServerData['ServerId'], "Realtimesync_Subcontent")
+                            try:
+                                LibrarySyncedIds = embydb.get_LibraryIds_by_EmbyIds(Ids)
+                            finally:
+                                dbio.DBCloseRO(self.ServerData['ServerId'], "Realtimesync_Subcontent")
+
+                        if not LibrarySyncedIds or not any(
+                            MediaType in self.LibrarySyncedContent.get(LibrarySyncedId, ())
+                            for LibraryRows in LibrarySyncedIds.values()
+                            for LibrarySyncedId, in LibraryRows
+                        ):
+                            break
 
                         Payload = self.request_items(Request, Params, BusyFunction, Strict)
 
                         if 'Items' in Payload:
+                            Batch = []
                             for Item in Payload['Items']: # Check if content is an synced content update
                                 if Item['Type'] == MediaType:
                                     if Item['Id'] in LibrarySyncedIds:
-                                        for LibrarySyncedId in LibrarySyncedIds[Item['Id']]:
-                                            if MediaType in self.LibrarySyncedContent[LibrarySyncedId[0]]:
-                                                if Item['Id'] in Ids:
-                                                    del Ids[Ids.index(Item['Id'])]
-
-                                                Item['LibraryId'] = LibrarySyncedId[0]
-                                                ItemsQueue.put(Item)
+                                        for LibrarySyncedId, in LibrarySyncedIds[Item['Id']]:
+                                            if MediaType in self.LibrarySyncedContent.get(LibrarySyncedId, ()):
+                                                MatchedIds[Item['Id']] += 1
+                                                Batch.append(dict(Item, LibraryId=LibrarySyncedId))
                                                 CounterFound += 1
+                            if Batch:
+                                ItemsQueue.put(Batch)
                     else:
+                        UnmatchedIds = Counter(Ids)
+                        Remaining = len(Ids)
                         for LibrarySyncedId in self.LibrarySyncedNames:
-                            if str(LibrarySyncedId) not in ("999999999",):
-                                Params.update({'ParentId': LibrarySyncedId})
-                            else:
-                                if MediaType != "Person":
-                                    continue
+                            SyncedTypes = self.LibrarySyncedContent.get(LibrarySyncedId)
+                            if SyncedTypes is not None and MediaType not in SyncedTypes:
+                                continue
 
+                            if str(LibrarySyncedId) == "999999999":
+                                continue
+
+                            Params['ParentId'] = LibrarySyncedId
                             Payload = self.request_items(Request, Params, BusyFunction, Strict)
 
                             if 'Items' in Payload:
+                                Batch = []
                                 for Item in Payload['Items']:
                                     if Item['Type'] == MediaType:
                                         Item['LibraryId'] = LibrarySyncedId
 
-                                        if Item['Id'] in Ids:
-                                            del Ids[Ids.index(Item['Id'])]
+                                        ItemId = Item['Id']
+                                        if UnmatchedIds[ItemId]:
+                                            UnmatchedIds[ItemId] -= 1
+                                            MatchedIds[ItemId] += 1
+                                            Remaining -= 1
 
-                                        ItemsQueue.put(Item)
+                                        Batch.append(Item)
                                         CounterFound += 1
+                                if Batch:
+                                    ItemsQueue.put(Batch)
 
-                            if not Ids or utils.SystemShutdown: # Stop only after every requested ID has been resolved.
+                            if not Remaining or utils.SystemShutdown: # Stop only after every requested ID has been resolved.
                                 break
+
+                    if MatchedIds:
+                        Unmatched = []
+                        for ItemId in Ids:
+                            if MatchedIds[ItemId]:
+                                MatchedIds[ItemId] -= 1
+                            else:
+                                Unmatched.append(ItemId)
+                        Ids[:] = Unmatched
             else: # Resolve requested items for remote playback or generated ListItems
                 Payload = self.request_items(Request, Params, BusyFunction, Strict)
 
@@ -366,8 +408,17 @@ class API:
             RequestLocal, Params = self.get_Items_Request(ParentId, MediaType, Basic, Extra, UserData)
             CustomLimit = bool(Extra and "Limit" in Extra)
 
+            if ProcessProgressId and ProcessProgressId in self.ProcessProgress:
+                with utils.SafeLock(self.ProcessProgressCondition):
+                    if self.ProcessProgress.get(ProcessProgressId) != -1:
+                        self.ProcessProgress[ProcessProgressId] = 0
+                        self.ProcessProgressCondition.notify_all()
+
             utils.start_thread(self.produce_Items, (RequestLocal, ItemsQueue, Params, ProcessProgressId, CustomLimit, BusyFunction))
+            ExpectedTypes = frozenset(Type.lower() for Type in MediaType.split(","))
             ExitLoop = False
+            ConsumedCount = 0
+            LastReported = 0
 
             while True:
                 Items = ItemsQueue.getall(lambda: utils.SystemShutdown)
@@ -386,15 +437,24 @@ class API:
                         ExitLoop = True
                         break
 
-                    if Item['Type'].lower() == MediaType.lower():
+                    ConsumedCount += 1
+                    if Item['Type'].lower() in ExpectedTypes:
                         if MediaType == "Studio":
                             Item['StudioForSeries'] = True
                         yield Item
+
+                    if ProcessProgressId and ConsumedCount - LastReported >= 50:
+                        self.advance_Progress(ProcessProgressId, ConsumedCount)
+                        LastReported = ConsumedCount
 
                 del Items  # release memory
 
                 if ExitLoop:
                     break
+
+                if ProcessProgressId and ConsumedCount > LastReported:
+                    self.advance_Progress(ProcessProgressId, ConsumedCount)
+                    LastReported = ConsumedCount
 
 
     def produce_Items(self, Request, ItemsQueue, *Args):
@@ -402,6 +462,131 @@ class API:
             self.async_get_Items(Request, ItemsQueue, *Args)
         except Exception as Error:
             ItemsQueue.put(ItemQueryError(str(Error)))
+
+    def get_boxset_ids(self, ParentId):
+        return tuple(BoxSet['Id'] for BoxSet in self.get_Items(
+            ParentId, ("BoxSet",), True, {'GroupItemsIntoCollections': True}, "", None, True))
+
+    def get_boxset_contents(self, BoxSetId, ConnectionId, Abort):
+        class BoxSetItems:
+            def __init__(self):
+                self.Items = []
+
+            def put(self, Data):
+                if utils.SystemShutdown or Abort.is_set():
+                    raise InterruptedError("BoxSet prefetch cancelled")
+                if Data == "QUIT":
+                    return
+                for Item in Data:
+                    if Item['Type'] in ("Movie", "Video"):
+                        self.Items.append(Item)
+
+        Request, Params = self.get_Items_Request(
+            BoxSetId, "Movie,Video", True,
+            {'GroupItemsIntoCollections': True, "Fields": "PresentationUniqueKey"},
+            False)
+        Items = BoxSetItems()
+        self.async_get_Items(Request, Items, Params, "", False, None, ConnectionId)
+        if utils.SystemShutdown or Abort.is_set():
+            raise InterruptedError("BoxSet prefetch cancelled")
+        return Items.Items
+
+    def prefetch_boxset_contents(self, BoxSetItems):
+        """Prefetch collection memberships concurrently while yielding BoxSets in order."""
+        HTTP = getattr(self.http, "HTTP", None)
+        QueryConnection = getattr(HTTP, "query_connection", None)
+        WorkerCount = getattr(paging, "CHANGE_QUERY_WORKERS", 4)
+        if not QueryConnection or WorkerCount <= 1:
+            yield from BoxSetItems
+            return
+
+        Source = iter(BoxSetItems)
+        First = next(Source, None)
+        if First is None:
+            return
+        Second = next(Source, None)
+        if Second is None:
+            yield First
+            return
+
+        def _iter_items():
+            yield First
+            yield Second
+            yield from Source
+
+        IndexedItems = iter(enumerate(_iter_items()))
+        Abort = threading.Event()
+        NextResult = 0
+
+        with ExitStack() as Connections:
+            Pool = ThreadPoolExecutor(max_workers=WorkerCount, thread_name_prefix="EmbyBoxSets")
+            Pending = {}
+            Ready = {}
+            ConnectionIds = []
+            Available = deque()
+            try:
+                def _next_query_entry():
+                    while True:
+                        Entry = next(IndexedItems, None)
+                        if Entry is None:
+                            return None
+                        Index, Item = Entry
+                        if not Item.get('Id'):
+                            Ready[Index] = Item
+                            continue
+                        return Index, Item
+
+                for _ in range(WorkerCount):
+                    Entry = _next_query_entry()
+                    if Entry is None:
+                        break
+                    Index, Item = Entry
+                    ConnectionId = Connections.enter_context(QueryConnection(Abort.is_set))
+                    ConnectionIds.append(ConnectionId)
+                    Future = Pool.submit(self.get_boxset_contents, Item['Id'], ConnectionId, Abort)
+                    Pending[Future] = (Index, Item, ConnectionId)
+
+                while Pending or Ready:
+                    if utils.SystemShutdown:
+                        raise ItemQueryError("BoxSet query cancelled")
+
+                    while Available and len(Pending) + len(Ready) < max(2 * WorkerCount, 8):
+                        Entry = _next_query_entry()
+                        if Entry is None:
+                            Available.clear()
+                            break
+                        Index, Item = Entry
+                        ConnectionId = Available.popleft()
+                        Future = Pool.submit(self.get_boxset_contents, Item['Id'], ConnectionId, Abort)
+                        Pending[Future] = (Index, Item, ConnectionId)
+
+                    if NextResult in Ready:
+                        Item = Ready.pop(NextResult)
+                        NextResult += 1
+                        yield Item
+                        continue
+
+                    if not Pending:
+                        break
+
+                    Done, _ = wait(Pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                    for Future in Done:
+                        Index, Item, ConnectionId = Pending.pop(Future)
+                        Item['_BoxSetContents'] = Future.result()
+                        Ready[Index] = Item
+                        Available.append(ConnectionId)
+            finally:
+                Abort.set()
+                Common = getattr(HTTP, "Common", None)
+                if Common:
+                    for ConnectionId in ConnectionIds:
+                        Common.socket_close(ConnectionId, False)
+                for Future in Pending:
+                    Future.cancel()
+                Pool.shutdown(wait=True)
+                CloseSource = getattr(Source, "close", None)
+                if CloseSource:
+                    CloseSource()
 
     def get_Items_Request(self, ParentId, MediaType, Basic, Extra, UserData):
         Request = f"Users/{self.ServerData['UserId']}/Items" if UserData else "Items"
@@ -419,30 +604,59 @@ class API:
         Params.setdefault('SortBy', "None")
         return Request, Params
 
+    def has_synced_video_changes(self, LibraryId, Items):
+        EmbyIds = tuple(dict.fromkeys(Item['Id'] for Item in Items if Item.get('UserData')))
+        if not EmbyIds:
+            return False
+
+        ServerId = self.ServerData['ServerId']
+        TaskId = "StartupChangeMappings"
+        try:
+            EmbyDB = dbio.DBOpenRO(ServerId, TaskId, Timeout=0)
+            try:
+                return EmbyDB.has_library_items(LibraryId, EmbyIds)
+            finally:
+                dbio.DBCloseRO(ServerId, TaskId)
+        except sqlite3.Error:
+            # Without a mapping check, let the usual detail worker handle the changes.
+            return False
+
     def get_ItemChanges(self, Query, ConnectionId, Abort):
         ParentId, MediaType, Extra = Query
         Request, Params = self.get_Items_Request(ParentId, MediaType, True, Extra, True)
+        CustomLimit = "Limit" in (Extra or {})
+        Params["EnableImages"] = False
+        if not CustomLimit:
+            ChangeLimit = getattr(paging, "CHANGE_PAGE_SIZE", None)
+            if ChangeLimit:
+                Params["Limit"] = ChangeLimit
+            elif MediaType in ("Movie", "Episode"):
+                Params["Limit"] = getattr(paging, "VIDEO_CHANGE_PAGE_SIZE", Params["Limit"])
+
         Items = _ChangeItems(MediaType, Abort)
         # Run pagination in the pool worker itself; no producer thread per query.
-        self.async_get_Items(Request, Items, Params, "", bool(Extra and "Limit" in Extra), None, ConnectionId)
+        self.async_get_Items(Request, Items, Params, "", CustomLimit, None, ConnectionId)
 
-        if (MediaType in ("Movie", "Episode") and "MinDateLastSavedForUser" in (Extra or {})
-                and any(Item.get("UserData") for Item in Items.Items)):
-            # Only check metadata in libraries where discovery returned video user data.
-            MetadataParams = dict(Params, EnableUserData=False)
-            MetadataParams["MinDateLastSaved"] = MetadataParams.pop("MinDateLastSavedForUser")
-            MetadataParams.pop("Fields", None)
-            Metadata = _ChangeItems(MediaType, Abort)
-            try:
-                self.async_get_Items(Request, Metadata, MetadataParams, "", False, None, ConnectionId)
-            except ItemQueryError:
-                # A failed optimization must leave the original update candidates intact.
-                pass
-            else:
-                MetadataIds = {str(Item['Id']) for Item in Metadata.Items}
-                for Item in Items.Items:
-                    if Item.get("UserData") and str(Item['Id']) not in MetadataIds:
-                        Item["UserDataOnly"] = True
+        if "MinDateLastSavedForUser" in (Extra or {}):
+            VideoTypes = tuple(Type for Type in MediaType.split(",") if Type in ("Movie", "Episode"))
+            VideoItems = [Item for Item in Items.Items if Item['Type'] in VideoTypes] if VideoTypes else ()
+            if VideoItems and self.has_synced_video_changes(ParentId, VideoItems):
+                # User data can be applied alone only to an already synced item.
+                PresentVideoTypes = tuple(dict.fromkeys(Item['Type'] for Item in VideoItems))
+                MetadataParams = dict(Params, EnableUserData=False, IncludeItemTypes=",".join(PresentVideoTypes))
+                MetadataParams["MinDateLastSaved"] = MetadataParams.pop("MinDateLastSavedForUser")
+                MetadataParams.pop("Fields", None)
+                Metadata = _ChangeItems(MetadataParams["IncludeItemTypes"], Abort)
+                try:
+                    self.async_get_Items(Request, Metadata, MetadataParams, "", False, None, ConnectionId)
+                except ItemQueryError:
+                    # A failed optimization must leave the original update candidates intact.
+                    pass
+                else:
+                    MetadataIds = {str(Item['Id']) for Item in Metadata.Items}
+                    for Item in VideoItems:
+                        if Item.get("UserData") and str(Item['Id']) not in MetadataIds:
+                            Item["UserDataOnly"] = True
 
         if utils.SystemShutdown or Abort.is_set():
             raise InterruptedError("Change discovery cancelled")
@@ -450,56 +664,61 @@ class API:
         return Items.Items
 
     def get_Changes(self, Queries):
-        """Fetch bounded independent queries and yield in their original order."""
-        Queries = iter(Queries)
+        """Keep independent connections busy while delivering results in input order."""
+        Queries = iter(enumerate(Queries))
         Abort = threading.Event()
+        WorkerCount = paging.CHANGE_QUERY_WORKERS
+        NextResult = 0
 
         with ExitStack() as Connections:
-            Pool = ThreadPoolExecutor(max_workers=paging.CHANGE_QUERY_WORKERS, thread_name_prefix="EmbyChanges")
-            Pending = deque()
+            Pool = ThreadPoolExecutor(max_workers=WorkerCount, thread_name_prefix="EmbyChanges")
+            Pending = {}
+            Ready = {}
             ConnectionIds = []
-
+            Available = deque()
             try:
-                for _ in range(paging.CHANGE_QUERY_WORKERS):
-                    Query = next(Queries, None)
-
-                    if Query is None:
+                for _ in range(WorkerCount):
+                    NextQuery = next(Queries, None)
+                    if NextQuery is None:
                         break
-
+                    Index, Query = NextQuery
                     ConnectionId = Connections.enter_context(self.http.HTTP.query_connection(Abort.is_set))
                     ConnectionIds.append(ConnectionId)
-                    Pending.append((Query, ConnectionId, Pool.submit(self.get_ItemChanges, Query, ConnectionId, Abort)))
+                    Future = Pool.submit(self.get_ItemChanges, Query, ConnectionId, Abort)
+                    Pending[Future] = (Index, Query, ConnectionId)
 
-                while Pending:
-                    Query, ConnectionId, Future = Pending.popleft()
+                while Pending or Ready:
+                    if utils.SystemShutdown:
+                        raise InterruptedError("Change discovery cancelled")
 
-                    while True:
-                        if utils.SystemShutdown:
-                            raise InterruptedError("Change discovery cancelled")
-
-                        try:
-                            Items = Future.result(timeout=0.1)
+                    # Keep the number of prefetched responses bounded if an early query stalls.
+                    while Available and len(Pending) + len(Ready) < max(2 * WorkerCount, 16):
+                        NextQuery = next(Queries, None)
+                        if NextQuery is None:
+                            Available.clear()
                             break
-                        except FutureTimeout:
-                            if Future.done():
-                                Items = Future.result()  # Propagate a worker's own TimeoutError.
-                                break
+                        Index, Query = NextQuery
+                        ConnectionId = Available.popleft()
+                        Future = Pool.submit(self.get_ItemChanges, Query, ConnectionId, Abort)
+                        Pending[Future] = (Index, Query, ConnectionId)
 
-                    yield Query, Items
-                    Query = next(Queries, None)
+                    if NextResult in Ready:
+                        Result = Ready.pop(NextResult)
+                        NextResult += 1
+                        yield Result
+                        continue
 
-                    if Query is not None:
-                        Pending.append((Query, ConnectionId, Pool.submit(self.get_ItemChanges, Query, ConnectionId, Abort)))
+                    Done, _ = wait(Pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                    for Future in Done:
+                        Index, Query, ConnectionId = Pending.pop(Future)
+                        Ready[Index] = Query, Future.result()
+                        Available.append(ConnectionId)
             finally:
                 Abort.set()
-
-                # Wake blocked I/O before joining; retries see the abort event.
                 for ConnectionId in ConnectionIds:
                     self.http.HTTP.Common.socket_close(ConnectionId, False)
-
-                for _, _, Future in Pending:
+                for Future in Pending:
                     Future.cancel()
-
                 Pool.shutdown(wait=True)
 
     def async_get_Items(self, Request, ItemsQueue, Params, ProcessProgressId, CustomLimit, BusyFunction, ConnectionId=""):
@@ -551,8 +770,7 @@ class API:
 
             # Special filters -> Emby's NameLessThan and NameStartsWith filter are too slow, do it manually
             if StartsWith:
-                Items = copy.Object(Payload['Items'])
-                del Payload
+                Items = Payload['Items']
                 Payload = {'Items': []}
 
                 for Item in Items:
@@ -616,6 +834,7 @@ class API:
                 ItemsQueue.put(Payload)
                 ReceivedItems = len(Payload)
                 ItemCounter += ReceivedItems
+                TotalRecords = 0
             else:
                 if utils.SystemShutdown or 'Items' not in Payload or not Payload['Items']:
                     ItemsQueue.put("QUIT")
@@ -625,10 +844,11 @@ class API:
                 ItemsQueue.put(Payload['Items'])
                 ReceivedItems = len(Payload['Items'])
                 ItemCounter += ReceivedItems
+                TotalRecords = Payload.get('TotalRecordCount') or 0
 
             del Payload  # release memory
 
-            if ReceivedItems < Limit:
+            if ReceivedItems < Limit and (not TotalRecords or ItemCounter >= TotalRecords):
                 ItemsQueue.put("QUIT")
                 return
 
@@ -640,7 +860,7 @@ class API:
                 ItemsQueue.put("QUIT")
                 return
 
-            Index += Limit
+            Index += ReceivedItems
 
     def get_Item(self, Id, MediaTypes, Dynamic, Basic, UserData, Strict=False):
         # Load Item from cache
@@ -698,8 +918,13 @@ class API:
         return Payload
 
 
-    def get_sync_queue(self, date):
-        Status, _, Payload = self.http.request("GET", f"Emby.Kodi.SyncQueue/{self.ServerData['UserId']}/GetItems", {'LastUpdateDT': date}, {}, False, "", None, "")
+    def get_sync_queue(self, date, Abort=None):
+        QueryConnection = getattr(getattr(self.http, "HTTP", None), "query_connection", None) if Abort is not None else None
+        if QueryConnection is not None:
+            with QueryConnection(Abort, "SYNCQUEUE") as ConnectionId:
+                Status, _, Payload = self.http.request("GET", f"Emby.Kodi.SyncQueue/{self.ServerData['UserId']}/GetItems", {'LastUpdateDT': date}, {}, False, "", None, ConnectionId)
+        else:
+            Status, _, Payload = self.http.request("GET", f"Emby.Kodi.SyncQueue/{self.ServerData['UserId']}/GetItems", {'LastUpdateDT': date}, {}, False, "", None, "")
         if Status == 404:  # The Kodi Companion server plugin is optional.
             return {"ItemsRemoved": []}
         if Status != 200 or not isinstance(Payload, dict) or not isinstance(Payload.get("ItemsRemoved"), list):
@@ -726,7 +951,13 @@ class API:
             self.http.Queues["ASYNC"].put((("DELETE", f"Users/{self.ServerData['UserId']}/FavoriteItems/{Id}", {}, False),))
 
     def post_capabilities(self):
-        self.http.request("POST", "Sessions/Capabilities/Full", {'Id': self.EmbySession[0]['Id'], 'SupportsRemoteControl': True, "QueueableMediaTypes": ["Audio", "Video"], 'PlayableMediaTypes': ["Audio", "Video"], 'SupportsMediaControl': True, 'SupportsSync': True, 'SupportedCommands': ["MoveUp", "MoveDown", "MoveLeft", "MoveRight", "Select", "Back", "ToggleContextMenu", "ToggleFullscreen", "ToggleOsdMenu", "GoHome", "PageUp", "NextLetter", "GoToSearch", "GoToSettings", "PageDown", "PreviousLetter", "TakeScreenshot", "VolumeUp", "VolumeDown", "ToggleMute", "SendString", "DisplayMessage", "SetAudioStreamIndex", "SetSubtitleStreamIndex", "SetRepeatMode", "SetShuffle", "SetPlaybackRate", "Mute", "Unmute", "SetVolume", "MovePlaylistItem", "RemoveFromPlaylist", "SetCurrentPlaylistItem", "ToggleStats", "Pause", "Unpause", "Play", "Playstate", "PlayNext", "PlayMediaSource", "DisplayContent"], 'IconUrl': "https://raw.githubusercontent.com/MediaBrowser/plugin.video.emby/master/kodi_icon.png"}, {}, False, "", None, "")
+        Payload = {'Id': self.EmbySession[0]['Id'], 'SupportsRemoteControl': True, "QueueableMediaTypes": ["Audio", "Video"], 'PlayableMediaTypes': ["Audio", "Video"], 'SupportsMediaControl': True, 'SupportsSync': True, 'SupportedCommands': ["MoveUp", "MoveDown", "MoveLeft", "MoveRight", "Select", "Back", "ToggleContextMenu", "ToggleFullscreen", "ToggleOsdMenu", "GoHome", "PageUp", "NextLetter", "GoToSearch", "GoToSettings", "PageDown", "PreviousLetter", "TakeScreenshot", "VolumeUp", "VolumeDown", "ToggleMute", "SendString", "DisplayMessage", "SetAudioStreamIndex", "SetSubtitleStreamIndex", "SetRepeatMode", "SetShuffle", "SetPlaybackRate", "Mute", "Unmute", "SetVolume", "MovePlaylistItem", "RemoveFromPlaylist", "SetCurrentPlaylistItem", "ToggleStats", "Pause", "Unpause", "Play", "Playstate", "PlayNext", "PlayMediaSource", "DisplayContent"], 'IconUrl': "https://raw.githubusercontent.com/MediaBrowser/plugin.video.emby/master/kodi_icon.png"}
+        Queues = getattr(self.http, "Queues", None)
+        HttpObj = getattr(self.http, "HTTP", None)
+        if Queues and getattr(HttpObj, "Running", False):
+            Queues["ASYNC"].put((("POST", "Sessions/Capabilities/Full", Payload, False),))
+        else:
+            self.http.request("POST", "Sessions/Capabilities/Full", Payload, {}, False, "", None, "")
 
     def session_add_user(self, session_id, user_id, option):
         if option:
@@ -785,8 +1016,13 @@ class API:
             Fields = EmbyFields[MediaType.lower()].copy()
 
             if not Dynamic:
-                if MediaType.lower() != "series" and "Studios" in Fields:
+                MediaKey = MediaType.lower()
+                if MediaKey not in ("series", "musicalbum") and "Studios" in Fields:
                     Fields.remove("Studios")
+                if MediaKey == "episode":
+                    Fields = [Field for Field in Fields if Field not in ("SortName", "Taglines", "OfficialRating", "ShortOverview", "Tags")]
+                elif MediaKey == "season":
+                    Fields = [Field for Field in Fields if Field not in ("SortName", "Tags", "DateCreated")]
 
             # Playback metadata used by remote playback and generated ListItems
             if Dynamic:

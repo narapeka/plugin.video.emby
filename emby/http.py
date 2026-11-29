@@ -501,9 +501,14 @@ class HTTP:
 
                 while not self.RequestBusy["MAIN"].acquire(timeout=0.1):
                     pass
-        else: # Use explicit connection (ping)
+        elif Handler == "System/Ping":
+            # A keepalive must never wait behind a request paused for playback or sleep.
+            if not self.RequestBusy[ConnectionId].acquire(blocking=False):
+                return noData(0, {}, Binary)
+        else:
             while not self.RequestBusy[ConnectionId].acquire(timeout=0.1):
-                pass
+                if utils.SystemShutdown:
+                    return noData(601, {}, Binary)
 
         RequestId = f"REQUEST{ConnectionId}_{uuid.uuid4()}"
         self.Response[RequestId] = False
@@ -647,10 +652,10 @@ class HTTP:
             # open socket
             if ConnectionId not in self.Connection:
                 StatusCodeConnect = self.Common.socket_open(
-                    ConnectionString, ConnectionId, CloseConnection, Abort if SimilarRequest else None)
+                    ConnectionString, ConnectionId, CloseConnection, Abort)
 
                 if StatusCodeConnect:
-                    if not SimilarRequest and StatusCodeConnect not in (608, 609, 610, 611): # wrong Emby server address or SSL issue
+                    if not SimilarRequest and StatusCodeConnect not in (601, 608, 609, 610, 611):
                         if self.ServerData['ServerId'] in utils.EmbyServers:
                             utils.EmbyServers[self.ServerData['ServerId']].ServerReconnect(True)
 
@@ -691,7 +696,7 @@ class HTTP:
             else:
                 StatusCode, Header, Payload = self.socket_request(Method, Handler, Params, Binary, 12, 1200, ConnectionId,  ConnectionString, CloseConnection)
 
-            if SimilarRequest and Abort():
+            if Abort and Abort():
                 self.Response[RequestId] = noData(601, {}, Binary)
                 break
 
@@ -911,6 +916,8 @@ class HTTP:
         if Command[0] == "QUIT":
             return True
 
+        PlaybackReport = self.OnPlaybackReport and Command[1] in ("Sessions/Playing", "Sessions/Playing/Progress", "Sessions/Playing/Stopped")
+        ReportPending = PlaybackReport
         with utils.SafeLock(self.RequestBusy["ASYNC"]):
             while True:
                 # Connect socket
@@ -923,14 +930,13 @@ class HTTP:
 
                 self.update_header("ASYNC")
 
-                PlaybackReport = self.OnPlaybackReport and Command[1] in ("Sessions/Playing", "Sessions/Playing/Progress", "Sessions/Playing/Stopped")
-                if PlaybackReport:
+                if ReportPending:
                     self.notify_playback_report(Command)
+                    ReportPending = False
 
-                if Priority:
-                    StatusCode, _, _ = self.socket_request(Command[0], Command[1], Command[2], True, 3, 3, "ASYNC",  self.ServerData['ServerUrl'], False)
-                else:
-                    StatusCode, _, _ = self.socket_request(Command[0], Command[1], Command[2], True, 1, 0.1, "ASYNC",  self.ServerData['ServerUrl'], False)
+                TimeoutSend, TimeoutRecv = (1, 1) if Command[1] == "System/Ping" else (3, 3)
+                StatusCode, _, _ = self.socket_request(Command[0], Command[1], Command[2], True,
+                    TimeoutSend, TimeoutRecv, "ASYNC", self.ServerData['ServerUrl'], False)
 
                 if PlaybackReport and Command[1] == "Sessions/Playing/Stopped" and 200 <= StatusCode < 300:
                     self.notify_playback_report(Command, Accepted=True)
@@ -941,7 +947,7 @@ class HTTP:
                 if StatusCode in (600, 605, 612, 698): # no data received, broken pipes, undefined error, Socket IO error -> Re-try
                     self.Common.socket_close("ASYNC")
 
-                    if not self.Running or utils.SystemShutdown:
+                    if not self.Running or utils.sleep(0.1):
                         return True
 
                     continue
@@ -992,7 +998,7 @@ class HTTP:
             PayloadTotalLength, PayloadTotal = self.processData(PayloadTotal, PayloadTotalLength, PayloadRecv)
 
     def getPayloadByChunks(self, PayloadTotal, PayloadTotalLength, PayloadRecv, ConnectionId, TimeoutRecv):
-        PayloadChunkBuffer = PayloadRecv
+        PayloadChunkBuffer = bytearray(PayloadRecv)
 
         while True:
             while b"\r\n" not in PayloadChunkBuffer:
@@ -1001,11 +1007,11 @@ class HTTP:
                 if StatusCodeSocket:
                     return None, None, StatusCodeSocket
 
-                PayloadChunkBuffer += PayloadRecv
+                PayloadChunkBuffer.extend(PayloadRecv)
 
-            ChunkedData = PayloadChunkBuffer.split(b"\r\n", 1)
-            ChunkDataLen = int(ChunkedData[0].split(b";", 1)[0].strip(), 16)
-            PayloadChunkBuffer = ChunkedData[1]
+            HeaderEnd = PayloadChunkBuffer.index(b"\r\n")
+            ChunkDataLen = int(PayloadChunkBuffer[:HeaderEnd].split(b";", 1)[0].strip(), 16)
+            del PayloadChunkBuffer[:HeaderEnd + 2]
 
             if not ChunkDataLen:
                 while b"\r\n" not in PayloadChunkBuffer:
@@ -1014,7 +1020,7 @@ class HTTP:
                     if StatusCodeSocket:
                         return None, None, StatusCodeSocket
 
-                    PayloadChunkBuffer += PayloadRecv
+                    PayloadChunkBuffer.extend(PayloadRecv)
 
                 if PayloadChunkBuffer.startswith(b"\r\n"):
                     return PayloadTotal, PayloadTotalLength, 0
@@ -1025,7 +1031,7 @@ class HTTP:
                     if StatusCodeSocket:
                         return None, None, StatusCodeSocket
 
-                    PayloadChunkBuffer += PayloadRecv
+                    PayloadChunkBuffer.extend(PayloadRecv)
 
                 return PayloadTotal, PayloadTotalLength, 0
 
@@ -1035,10 +1041,11 @@ class HTTP:
                 if StatusCodeSocket:
                     return None, None, StatusCodeSocket
 
-                PayloadChunkBuffer += PayloadRecv
+                PayloadChunkBuffer.extend(PayloadRecv)
 
-            PayloadTotalLength, PayloadTotal = self.processData(PayloadTotal, PayloadTotalLength, PayloadChunkBuffer[:ChunkDataLen])
-            PayloadChunkBuffer = PayloadChunkBuffer[ChunkDataLen + 2:]
+            Data = bytes(memoryview(PayloadChunkBuffer)[:ChunkDataLen])
+            PayloadTotalLength, PayloadTotal = self.processData(PayloadTotal, PayloadTotalLength, Data)
+            del PayloadChunkBuffer[:ChunkDataLen + 2]
 
 
     def disable_thread(self, Id):

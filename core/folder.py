@@ -1,6 +1,3 @@
-import json
-from helper import copy
-
 class Folder:
     def __init__(self, SQLs):
         self.SQLs = SQLs
@@ -9,8 +6,6 @@ class Folder:
         self.SQLs = SQLs
 
     def change(self, Item, IncrementalSync):
-        EmbyItem = copy.Object(Item)
-
         if 'Path' in Item and Item['Path']:
             if Item['Path'].find("/") >= 0: # Linux
                 Path = f"{Item['Path']}/"
@@ -19,8 +14,7 @@ class Folder:
         else:
             Path = None
 
-        self.SQLs["emby"].add_reference_folder(Item['Id'], Item['LibraryId'], Path, json.dumps(EmbyItem))
-        del EmbyItem
+        self.SQLs["emby"].add_reference_folder(Item['Id'], Item['LibraryId'], Path, None)
 
         return True
 

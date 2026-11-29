@@ -45,10 +45,8 @@ class Videos:
         common.set_MetaItems(Item, self.SQLs, self.GenreObject, self.Library, "Genre", "GenreItems", "", IncrementalSync, Item["LibraryId"])
         common.set_MetaItems(Item, self.SQLs, self.StudioObject, self.Library, "Studio", "Studios", "", IncrementalSync, Item["LibraryId"])
         common.set_MetaItems(Item, self.SQLs, self.TagObject, self.Library, "Tag", 'TagItems', "", IncrementalSync, Item["LibraryId"])
-        PersonMappings = {}
-        common.set_people(Item, self.SQLs, self.PersonObject, self.Library,
-                          IncrementalSync, PersonMappings)
-        self.SQLs["emby"].add_streamdata(Item['Id'], Item['MediaSources'])
+        common.set_people(Item, self.SQLs, self.PersonObject, self.Library, IncrementalSync)
+        self.SQLs["emby"].add_streamdata(Item['Id'], Item['MediaSources'], Replace=Item['UpdateItem'] or IncrementalSync)
 
         if Item['UpdateItem']:
             common.delete_ContentItemReferences(Item['KodiItemId'], Item['KodiFileId'], self.SQLs, "movie", False, Item['MediaSources'][0]['KodiStreams']['Subtitle'] or Item['MediaSources'][0]['KodiStreams']['Audio'] or Item['MediaSources'][0]['KodiStreams']['Video'])
@@ -65,13 +63,13 @@ class Videos:
         common.set_Genre_links(Item['KodiItemId'], self.SQLs, "movie", Item["GenreItems"])
         common.set_Studio_links(Item['KodiItemId'], self.SQLs, "movie", Item["Studios"])
         common.set_Tag_links(Item['KodiItemId'], self.SQLs, "movie", Item["TagItems"])
-        common.set_Actor_links(Item['KodiItemId'], self.SQLs, "movie", Item["CastItems"],
-                               PersonMappings)
-        common.set_Writer_links(Item['KodiItemId'], self.SQLs, "movie", Item["WritersItems"],
-                                PersonMappings)
-        common.set_Director_links(Item['KodiItemId'], self.SQLs, "movie", Item["DirectorsItems"],
-                                  PersonMappings)
-        self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], Item['KodiFileId'], "videoversion")
+        common.set_Actor_links(Item['KodiItemId'], self.SQLs, "movie", Item["CastItems"])
+        common.set_Writer_links(Item['KodiItemId'], self.SQLs, "movie", Item["WritersItems"])
+        common.set_Director_links(Item['KodiItemId'], self.SQLs, "movie", Item["DirectorsItems"])
+        if Item['UpdateItem']:
+            self.SQLs["video"].common_db.replace_artwork(Item['KodiArtwork'], Item['KodiFileId'], "videoversion")
+        else:
+            self.SQLs["video"].common_db.add_artwork(Item['KodiArtwork'], Item['KodiFileId'], "videoversion")
         Item['KodiUniqueId'] = self.SQLs["video"].add_uniqueids(Item['KodiItemId'], Item['ProviderIds'], "movie", 'imdb')
         Item['KodiRatingId'] = self.SQLs["video"].add_ratings(Item['KodiItemId'], "movie", "default", Item['CommunityRating'])
 
@@ -80,13 +78,13 @@ class Videos:
 
         if Item['UpdateItem']:
             self.SQLs["video"].update_movie(Item['KodiItemId'], Item['KodiFileId'], Item['Name'], Item['Overview'], Item['ShortOverview'], Item['Tagline'], Item['KodiRatingId'], Item['Writers'], Item['KodiArtwork']['poster'], Item['KodiUniqueId'], Item['SortName'], Item['KodiRunTimeTicks'], Item['OfficialRating'], Item['Genre'], Item['Directors'], Item['OriginalTitle'], Item['Studio'], None, Item['KodiArtwork']['fanart'].get('fanart', None), Item['ProductionLocations'][0], Item['KodiPremiereDate'], None, Item['KodiFilename'], Item['KodiStackedFilename'], Item['KodiDateCreated'], Item['MediaSources'][0]['Name'], Item['KodiPathId'], Item['KodiPath'], Item['KodiFullPath'])
-            self.SQLs["emby"].update_reference_video(Item['Id'], Item['ParentId'], Item['PresentationUniqueKey'], Item['LibraryId'])
+            self.SQLs["emby"].update_reference_video(Item['Id'], Item['ParentId'], Item['PresentationUniqueKey'], Item['LibraryId'], Item['Path'])
 
         else: # new item
             self.SQLs["video"].add_movie(Item['KodiItemId'], Item['KodiFileId'], Item['Name'], Item['Overview'], Item['ShortOverview'], Item['Tagline'], Item['KodiRatingId'], Item['Writers'], Item['KodiArtwork']['poster'], Item['KodiUniqueId'], Item['SortName'], Item['KodiRunTimeTicks'], Item['OfficialRating'], Item['Genre'], Item['Directors'], Item['OriginalTitle'], Item['Studio'], None, Item['KodiArtwork']['fanart'].get('fanart', None), Item['ProductionLocations'][0], Item['KodiFullPath'], Item['KodiPathId'], Item['KodiPremiereDate'], Item['KodiFilename'], Item['KodiDateCreated'], None, Item['KodiStackedFilename'], Item['MediaSources'][0]['Name'])
             self.SQLs["emby"].add_reference_video(Item['Id'], Item['LibraryId'], Item['KodiItemId'], Item['KodiFileId'], Item['ParentId'], Item['PresentationUniqueKey'], Item['Path'], Item['KodiPathId'])
 
-        common.update_boxsets(IncrementalSync, Item['ParentId'], Item['LibraryId'], self.SQLs, self.Library) # Update Boxset
+        common.update_boxsets(IncrementalSync, Item, self.SQLs, self.Library)
         common.add_multiversion(Item, "Video", self.Library, self.SQLs, None, None)
         return not Item['UpdateItem']
 
@@ -120,8 +118,8 @@ class Videos:
 
             common.update_multiversion(self.SQLs["emby"], "Video", Item['Id'], Item['LibraryId'], Item.get('PresentationUniqueKey', ''))
         else:
-            LibrarySyncedName = self.Library.LibrarySyncedNames[Item['LibraryId']]
-            self.SQLs["video"].delete_library_links_tags(Item['KodiItemId'], "movie", LibrarySyncedName)
+            TagId = self.SQLs["emby"].get_KodiId_by_EmbyId_EmbyType(f"{utils.MappingIds['Tag']}00{Item['LibraryId']}", "Tag")
+            self.SQLs["video"].delete_library_links_tags(Item['KodiItemId'], "movie", TagId)
 
     def set_favorite(self, IsFavorite, Item):
         common.validate_FavoriteImage(Item)

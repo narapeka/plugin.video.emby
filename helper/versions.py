@@ -56,11 +56,15 @@ def version_tag(Source):
 
 
 def sort_sources(Sources):
+    Sources = list(Sources)
+    if len(Sources) <= 1:
+        return Sources
     def key(Source):
         Info = source_info(Source)
         Name = (Info.get('Name') or '').strip().casefold()
         return (version_tag(Source) != 'default', Name, str(Info.get('Id', Info.get('MediaSourceId', ''))))
-    return sorted(Sources, key=key)
+    Sources.sort(key=key)
+    return Sources
 
 
 def highest_resolution_index(Sources):

@@ -49,17 +49,22 @@ class MusicVideo:
             KodiItemIdCurrent = KodiItemIds[Index]
             KodiPathIdCurrent = KodiPathIds[Index]
             KodiFileIdCurrent = KodiFileIds[Index]
+            UpdateItem['KodiItemId'] = KodiItemIdCurrent
+            UpdateItem['KodiFileId'] = KodiFileIdCurrent
             EmbyMusicArtistIds, EmbyMusicGenreIds = self.set_metadata(UpdateItem, IncrementalSync)
             common.delete_ContentItemReferences(KodiItemIdCurrent, KodiFileIdCurrent, self.SQLs, "musicvideo", False, Item['MediaSources'][0]['KodiStreams']['Subtitle'] or Item['MediaSources'][0]['KodiStreams']['Audio'] or Item['MediaSources'][0]['KodiStreams']['Video'])
             common.set_path_filename(UpdateItem, self.Library.ServerData['ServerId'], None)
             common.set_multipart(UpdateItem, self.Library)
+            if LibraryId == Item['LibraryId']:
+                Item['KodiPath'] = UpdateItem['KodiPath']
+                Item['KodiFilename'] = UpdateItem['KodiFilename']
+                Item['KodiFullPath'] = UpdateItem['KodiFullPath']
             self.assign_metadata(UpdateItem, KodiItemIdCurrent, KodiFileIdCurrent)
             self.SQLs["video"].update_musicvideos(KodiItemIdCurrent, KodiFileIdCurrent, UpdateItem['Name'], UpdateItem['KodiArtwork']['poster'], UpdateItem['KodiRunTimeTicks'], UpdateItem['Directors'], UpdateItem['Studio'], UpdateItem['Overview'], UpdateItem['Album'], UpdateItem['MusicArtist'], UpdateItem['MusicGenre'], UpdateItem['IndexNumber'], UpdateItem['KodiPremiereDate'], UpdateItem['KodiFilename'], UpdateItem['KodiStackedFilename'], UpdateItem['KodiDateCreated'], KodiPathIdCurrent, UpdateItem['KodiPath'], bool(PlaylistTag), UpdateItem['KodiFullPath'])
             common.remove_old_EmbyMusicArtist(self.SQLs["emby"], UpdateItem['Id'], UpdateItem['LibraryId'], EmbyMusicArtistIds, self.MusicArtistObject, IncrementalSync)
             common.remove_old_EmbyMusicGenre(self.SQLs["emby"], UpdateItem['Id'], UpdateItem['LibraryId'], EmbyMusicGenreIds, self.MusicGenreObject, IncrementalSync)
-            self.SQLs["emby"].update_reference_musicvideo(UpdateItem['Id'], UpdateItem['PresentationUniqueKey'], UpdateItem['LibraryId'], EmbyMusicArtistIds, EmbyMusicGenreIds)
+            self.SQLs["emby"].update_reference_musicvideo(UpdateItem['Id'], UpdateItem['PresentationUniqueKey'], UpdateItem['LibraryId'], EmbyMusicArtistIds, EmbyMusicGenreIds, UpdateItem['Path'])
 
-            common.update_boxsets(IncrementalSync, UpdateItem['ParentId'], UpdateItem['LibraryId'], self.SQLs, self.Library) # Update Boxset
             common.add_multiversion(UpdateItem, "MusicVideo", self.Library, self.SQLs, EmbyMusicArtistIds, EmbyMusicGenreIds)
             del UpdateItem
 
@@ -70,19 +75,20 @@ class MusicVideo:
 
             EmbyMusicArtistIds, EmbyMusicGenreIds = self.set_metadata(Item, IncrementalSync)
             KodiItemIdCurrent = self.SQLs["video"].create_entry_musicvideos()
-            Item['KodiItemId'] = common.add_Ids_SingleContent(KodiItemIds, KodiItemIdCurrent)
             KodiFileIdCurrent = self.SQLs["video"].create_entry_file()
-            Item['KodiFileId'] = common.add_Ids_SingleContent(KodiFileIds, KodiFileIdCurrent)
+            Item['KodiItemId'] = KodiItemIdCurrent
+            Item['KodiFileId'] = KodiFileIdCurrent
             common.set_path_filename(Item, self.Library.ServerData['ServerId'], None)
             common.set_multipart(Item, self.Library)
             KodiPathIdCurrent = self.SQLs["video"].get_add_path(Item['KodiPath'], "musicvideos")
+            Item['KodiItemId'] = common.add_Ids_SingleContent(KodiItemIds, KodiItemIdCurrent)
+            Item['KodiFileId'] = common.add_Ids_SingleContent(KodiFileIds, KodiFileIdCurrent)
             Item['KodiPathId'] = common.add_Ids_SingleContent(KodiPathIds, KodiPathIdCurrent)
             Item['LibraryIds'] = common.add_Ids_SingleContent(LibraryIds, Item['LibraryId'])
             self.assign_metadata(Item, KodiItemIdCurrent, KodiFileIdCurrent)
             self.SQLs["video"].add_musicvideos(KodiItemIdCurrent, KodiFileIdCurrent, Item['Name'], Item['KodiArtwork']['poster'], Item['KodiRunTimeTicks'], Item['Directors'], Item['Studio'], Item['Overview'], Item['Album'], Item['MusicArtist'], Item['MusicGenre'], Item['IndexNumber'], Item['KodiFullPath'], KodiPathIdCurrent, Item['KodiPremiereDate'], Item['KodiDateCreated'], Item['KodiFilename'], Item['KodiStackedFilename'], bool(PlaylistTag))
             self.SQLs["emby"].add_reference_musicvideo(Item['Id'], Item['LibraryId'], KodiItemIds, KodiFileIds, Item['PresentationUniqueKey'], Item['Path'], KodiPathIds, Item['LibraryIds'], EmbyMusicArtistIds, EmbyMusicGenreIds)
 
-            common.update_boxsets(IncrementalSync, Item['ParentId'], Item['LibraryId'], self.SQLs, self.Library) # Update Boxset
             common.add_multiversion(Item, "MusicVideo", self.Library, self.SQLs, EmbyMusicArtistIds, EmbyMusicGenreIds)
 
         return not Item['UpdateItem']
@@ -183,7 +189,7 @@ class MusicVideo:
                 Item['KodiItemId'] = common.del_Ids_SingleContent(KodiItemIds, KodiItemIdCurrent)
                 Item['KodiFileId'] = common.del_Ids_SingleContent(KodiFileIds, KodiFileIdCurrent)
                 Item['KodiPathId'] = common.del_Ids_SingleContent(KodiPathIds, KodiPathIdCurrent)
-                common.delete_ContentItemReferences(KodiItemIdCurrent, KodiFileIdCurrent, self.SQLs, "musicvideo", False, True)
+                common.delete_ContentItemReferences(KodiItemIdCurrent, KodiFileIdCurrent, self.SQLs, "musicvideo", True, True)
             else:
                 KodiItemIdCurrent = None
                 KodiFileIdCurrent = None
@@ -194,8 +200,8 @@ class MusicVideo:
             if not Deleted:
                 Item['LibraryIds'] = common.del_Ids_SingleContent(LibraryIds, Item['LibraryId'])
                 self.SQLs["emby"].update_deleted_musicvideo(Item['Id'], Item['KodiItemId'], Item['KodiFileId'], Item['KodiPathId'], Item['LibraryIds'])
-                LibrarySyncedName = self.Library.LibrarySyncedNames[Item['LibraryId']]
-                self.SQLs["video"].delete_library_links_tags(KodiItemIdCurrent, "musicvideo", LibrarySyncedName)
+                TagId = self.SQLs["emby"].get_KodiId_by_EmbyId_EmbyType(f"{utils.MappingIds['Tag']}00{Item['LibraryId']}", "Tag")
+                self.SQLs["video"].delete_library_links_tags(KodiItemIdCurrent, "musicvideo", TagId)
 
     def set_favorite(self, IsFavorite, Item):
         common.validate_FavoriteImage(Item)

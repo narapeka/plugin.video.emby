@@ -1,3 +1,4 @@
+import sqlite3
 import xbmc
 from helper import utils
 from . import common_db
@@ -24,7 +25,11 @@ class MusicDatabase:
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_song_strMusicBrainzTrackID on song (strMusicBrainzTrackID)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_song_strArtistDisp_strTitle on song (strArtistDisp, strTitle)")
             if self.cursor.execute("PRAGMA schema_version").fetchone()[0] != SchemaVersion:
-                self.cursor.execute("ANALYZE")
+                AnalyzeBulkIndexes = getattr(self, "_AnalyzeBulkIndexes", None)
+                if AnalyzeBulkIndexes is None:
+                    self.cursor.execute("ANALYZE")
+                else:
+                    AnalyzeBulkIndexes(self.cursor)
                 self.cursor.connection.commit()
                 self.cursor.execute("BEGIN IMMEDIATE TRANSACTION")
         except Exception as Error:
@@ -41,9 +46,6 @@ class MusicDatabase:
             self.cursor.execute("DROP INDEX IF EXISTS idx_song_idAlbum_lastplayed_iTimesPlayed")
             self.cursor.execute("DROP INDEX IF EXISTS idx_song_strMusicBrainzTrackID")
             self.cursor.execute("DROP INDEX IF EXISTS idx_song_strArtistDisp_strTitle")
-            self.cursor.execute("ANALYZE")
-            self.cursor.connection.commit()
-            self.cursor.execute("BEGIN IMMEDIATE TRANSACTION")
         except Exception as Error:
             xbmc.log(f"EMBY.database.music_db: Database delete index error: {Error}", xbmc.LOGERROR)
 
@@ -189,14 +191,17 @@ class MusicDatabase:
                 Comment = "\n".join(Line for Line in Lines if Line != Tag)
                 self.cursor.execute("UPDATE song SET comment = ? WHERE idSong = ?", (Comment, KodiId))
 
-    def add_song(self, KodiPathId, AlbumId, Artist, Genre, Title, Index, Runtime, PremiereDate, Year, Filename, CommunityRating, Comment, DateAdded, BitRate, SampleRate, Channels, MusicBrainzTrackID, ArtistSort, LibraryId, PlaylistId=""):
+    def create_entry_song(self):
+        self.cursor.execute("SELECT coalesce(max(idSong), 0) FROM song")
+        return self.cursor.fetchone()[0] + 1
+
+    def add_song(self, KodiPathId, AlbumId, Artist, Genre, Title, Index, Runtime, PremiereDate, Year, Filename, CommunityRating, Comment, DateAdded, BitRate, SampleRate, Channels, MusicBrainzTrackID, ArtistSort, LibraryId, PlaylistId="", KodiItemId=None):
         if CommunityRating:
             Rating = float(CommunityRating)
         else:
             Rating = 0.0
 
-        self.cursor.execute("SELECT coalesce(max(idSong), 0) FROM song")
-        idSong = self.cursor.fetchone()[0] + 1
+        idSong = KodiItemId if KodiItemId is not None else self.create_entry_song()
 
         if Comment:
             Comment = f"{Comment}\nEmbyLibraryId-{LibraryId}"
@@ -231,7 +236,7 @@ class MusicDatabase:
             xbmc.log(f"EMBY.database.music_db: update_song error: {KodiItemId}", xbmc.LOGERROR)
             return
 
-        CommentsCurrent = CommentCurrent[0].split("\n")
+        CommentsCurrent = (CommentCurrent[0] or "").split("\n")
         EmbyLibraryIds = ()
         EmbyPlaylistIds = ()
 
@@ -353,8 +358,10 @@ class MusicDatabase:
         while True:
             try:
                 self.cursor.execute("UPDATE genre SET strGenre = ? WHERE idGenre = ?", (GenreNameMod, GenreId))
-                break
-            except Exception:
+                return
+            except sqlite3.IntegrityError as Error:
+                if not str(Error).startswith("UNIQUE constraint failed: genre.strGenre") or len(GenreNameMod) >= 255:
+                    raise
                 GenreNameMod += " "
 
     def get_add_genre(self, GenreName):
@@ -430,7 +437,8 @@ class MusicDatabase:
                 if ArtworkData:
                     Thumbnail = ArtworkData[0]
 
-                return f"{DataPath[0]}{ItemData[2]}", Thumbnail, ItemData[1]
+                Folder, Separator, Options = DataPath[0].partition("|")
+                return f"{Folder}{ItemData[2]}{Separator}{Options}", Thumbnail, ItemData[1]
 
         return "", "", ""
 
