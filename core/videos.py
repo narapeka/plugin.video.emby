@@ -26,11 +26,17 @@ class Videos:
             return False
 
 
+        RebuiltStreams = ()
+        KodiSetId = None
         # ungroup versions
         if Item['UpdateItem']:
             Movieversions = self.SQLs["emby"].get_movieversions(Item['Id'])
 
             if len(Movieversions) > 1:
+                KodiSetId = self.SQLs["video"].get_setId(Item['KodiItemId']) or None
+                RebuiltStreams = self.SQLs["video"].get_authoritative_streams(Item['KodiFileId'])
+                if RebuiltStreams:
+                    OldPath = self.SQLs["video"].get_file_path(Item['KodiFileId']) or Item['EmbyFolder']
                 for Movieversion in Movieversions:
                     DelteItem = {'KodiFileId': Movieversion[1], 'KodiItemId': Movieversion[2], 'Id': Movieversion[0], 'KodiPathId': Movieversion[3], 'LibraryId': Item['LibraryId']}
                     self.remove(DelteItem, False)
@@ -49,7 +55,7 @@ class Videos:
         self.SQLs["emby"].add_streamdata(Item['Id'], Item['MediaSources'], Replace=Item['UpdateItem'] or IncrementalSync)
 
         if Item['UpdateItem']:
-            common.delete_ContentItemReferences(Item['KodiItemId'], Item['KodiFileId'], self.SQLs, "movie", False, Item['MediaSources'][0]['KodiStreams']['Subtitle'] or Item['MediaSources'][0]['KodiStreams']['Audio'] or Item['MediaSources'][0]['KodiStreams']['Video'])
+            common.delete_ContentItemReferences(Item['KodiItemId'], Item['KodiFileId'], self.SQLs, "movie", False)
             common.set_path_filename(Item, self.Library.ServerData['ServerId'], None)
             common.set_multipart(Item, self.Library)
         else:
@@ -81,7 +87,10 @@ class Videos:
             self.SQLs["emby"].update_reference_video(Item['Id'], Item['ParentId'], Item['PresentationUniqueKey'], Item['LibraryId'], Item['Path'])
 
         else: # new item
-            self.SQLs["video"].add_movie(Item['KodiItemId'], Item['KodiFileId'], Item['Name'], Item['Overview'], Item['ShortOverview'], Item['Tagline'], Item['KodiRatingId'], Item['Writers'], Item['KodiArtwork']['poster'], Item['KodiUniqueId'], Item['SortName'], Item['KodiRunTimeTicks'], Item['OfficialRating'], Item['Genre'], Item['Directors'], Item['OriginalTitle'], Item['Studio'], None, Item['KodiArtwork']['fanart'].get('fanart', None), Item['ProductionLocations'][0], Item['KodiFullPath'], Item['KodiPathId'], Item['KodiPremiereDate'], Item['KodiFilename'], Item['KodiDateCreated'], None, Item['KodiStackedFilename'], Item['MediaSources'][0]['Name'])
+            self.SQLs["video"].add_movie(Item['KodiItemId'], Item['KodiFileId'], Item['Name'], Item['Overview'], Item['ShortOverview'], Item['Tagline'], Item['KodiRatingId'], Item['Writers'], Item['KodiArtwork']['poster'], Item['KodiUniqueId'], Item['SortName'], Item['KodiRunTimeTicks'], Item['OfficialRating'], Item['Genre'], Item['Directors'], Item['OriginalTitle'], Item['Studio'], None, Item['KodiArtwork']['fanart'].get('fanart', None), Item['ProductionLocations'][0], Item['KodiFullPath'], Item['KodiPathId'], Item['KodiPremiereDate'], Item['KodiFilename'], Item['KodiDateCreated'], KodiSetId, Item['KodiStackedFilename'], Item['MediaSources'][0]['Name'])
+            if RebuiltStreams and common.stream_source_paths(OldPath) == common.stream_source_paths(
+                    Item['KodiStackedFilename'] or Item['KodiFullPath']):
+                self.SQLs["video"].restore_authoritative_streams(Item['KodiFileId'], RebuiltStreams)
             self.SQLs["emby"].add_reference_video(Item['Id'], Item['LibraryId'], Item['KodiItemId'], Item['KodiFileId'], Item['ParentId'], Item['PresentationUniqueKey'], Item['Path'], Item['KodiPathId'])
 
         common.update_boxsets(IncrementalSync, Item, self.SQLs, self.Library)

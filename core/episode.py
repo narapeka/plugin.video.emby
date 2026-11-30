@@ -73,9 +73,8 @@ class Episode:
             if PreserveFileState:
                 common.delete_ContentItemMetadata(Item['KodiItemId'], self.SQLs, 'episode', False)
             else:
-                Streams = Item['MediaSources'][0]['KodiStreams']
                 common.delete_ContentItemReferences(Item['KodiItemId'], Item['KodiFileId'], self.SQLs,
-                                                    'episode', False, Streams['Subtitle'] or Streams['Audio'] or Streams['Video'])
+                                                    'episode', False)
             common.set_multipart(Item, self.Library)
         else:
             Item['KodiItemId'] = self.SQLs["video"].create_entry_episode()
