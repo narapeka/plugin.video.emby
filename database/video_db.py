@@ -800,6 +800,17 @@ class VideoDatabase:
         self.cursor.execute("DELETE FROM sets WHERE idSet = ?", (idSet,))
 
     # file
+    def get_file_path(self, KodiFileId):
+        self.cursor.execute("SELECT path.strPath, files.strFilename FROM files JOIN path USING(idPath) WHERE files.idFile = ?",
+                            (KodiFileId,))
+        File = self.cursor.fetchone()
+        if not File:
+            return ""
+        if File[1].startswith(("stack://", "plugin://")):
+            return File[1]
+        Folder, Separator, Options = File[0].partition("|")
+        return Folder + File[1] + Separator + Options
+
     def add_file(self, idPath, Filename, dateAdded, KodiFileId, KodiStackedFilename):
         if KodiStackedFilename:
             Filename = KodiStackedFilename
@@ -1094,14 +1105,47 @@ class VideoDatabase:
 
     # streams
     def add_missing_streams(self, KodiFileId, MediaSource):
-        self.cursor.execute("SELECT EXISTS(SELECT 1 FROM streamdetails WHERE idFile = ?)", (KodiFileId,))
-        if not self.cursor.fetchone()[0]:
-            self.add_streams(KodiFileId, MediaSource['KodiStreams']['Video'], MediaSource['KodiStreams']['Audio'], MediaSource['KodiStreams']['Subtitle'], MediaSource['KodiRunTimeTicks'], DeleteExisting=False)
+        self.cursor.execute("SELECT DISTINCT iStreamType FROM streamdetails WHERE idFile = ?", (KodiFileId,))
+        ExistingTypes = {StreamType for StreamType, in self.cursor.fetchall()}
+        Streams = MediaSource['KodiStreams']
+        self.add_streams(KodiFileId, Streams['Video'] if 0 not in ExistingTypes else (),
+                         Streams['Audio'] if 1 not in ExistingTypes else (),
+                         Streams['Subtitle'] if 2 not in ExistingTypes else (),
+                         MediaSource['KodiRunTimeTicks'], DeleteExisting=False)
 
     def delete_streams(self, KodiFileId):
         self.cursor.execute("DELETE FROM streamdetails WHERE idFile = ?", (KodiFileId,))
 
-    def add_streams(self, KodiFileId, videostream, audiostream, subtitlestream, runtime, Compare=False, DeleteExisting=True):
+    @staticmethod
+    def _stream_columns():
+        Columns = "idFile, iStreamType, strVideoCodec, fVideoAspect, iVideoWidth, iVideoHeight, iVideoDuration, strStereoMode, strVideoLanguage, strHdrType, strAudioCodec, iAudioChannels, strAudioLanguage, strSubtitleLanguage"
+        if utils.DatabaseFiles["video-version"] >= 144:
+            Columns += ", strHdrDetail"
+        if utils.DatabaseFiles["video-version"] >= 148:
+            Columns += ", iSource, iVersion"
+        if utils.DatabaseFiles["video-version"] >= 149:
+            Columns += ", iFlags"
+        return Columns
+
+    def get_authoritative_streams(self, KodiFileId):
+        if utils.DatabaseFiles["video-version"] < 148:
+            return ()
+        self.cursor.execute(f"SELECT {self._stream_columns()} FROM streamdetails "
+                            "WHERE idFile = ? AND iSource IN (20, 30) ORDER BY rowid", (KodiFileId,))
+        return self.cursor.fetchall()
+
+    def restore_authoritative_streams(self, KodiFileId, Streams):
+        if not Streams:
+            return
+        StreamTypes = sorted({Stream[1] for Stream in Streams})
+        Placeholders = ", ".join("?" for _ in StreamTypes)
+        self.cursor.execute(f"DELETE FROM streamdetails WHERE idFile = ? AND iStreamType IN ({Placeholders})",
+                            (KodiFileId, *StreamTypes))
+        Placeholders = ", ".join("?" for _ in Streams[0])
+        self.cursor.executemany(f"INSERT INTO streamdetails({self._stream_columns()}) VALUES ({Placeholders})",
+                                ((KodiFileId, *Stream[1:]) for Stream in Streams))
+
+    def add_streams(self, KodiFileId, videostream, audiostream, subtitlestream, runtime, Compare=False, DeleteExisting=True, *, PreserveKodiStreams=True):
         #FLAG_NONE = 0x0000
         #FLAG_DEFAULT = 0x0001
         #FLAG_DUB = 0x0002
@@ -1124,7 +1168,7 @@ class VideoDatabase:
                 if track['hearingimpaired']:
                     Flags |= 0x0080
 
-                SQLData.append((KodiFileId, 0, track['codec'], track['aspect'], track['width'], track['height'], runtime, track['stereomode'], track['language'], track['hdrtype'], None, None, None, None, track['hdrdetail'], 40, 2, Flags))
+                SQLData.append((KodiFileId, 0, track['codec'], track['aspect'], track['width'], track['height'], runtime, track['stereomode'], track['language'], track['hdrtype'], None, None, None, None, track['hdrdetail'], 10, 2, Flags))
 
             for track in audiostream:
                 Flags = 0x0000
@@ -1135,7 +1179,7 @@ class VideoDatabase:
                 if track['hearingimpaired']:
                     Flags |= 0x0080
 
-                SQLData.append((KodiFileId, 1, None, None, None, None, None, None, None, None, track['codec'], track['channels'], track['language'], None, None, 40, 2, Flags))
+                SQLData.append((KodiFileId, 1, None, None, None, None, None, None, None, None, track['codec'], track['channels'], track['language'], None, None, 10, 2, Flags))
 
             for track in subtitlestream:
                 Flags = 0x0000
@@ -1146,17 +1190,17 @@ class VideoDatabase:
                 if track['default']:
                     Flags |= 0x0001
 
-                SQLData.append((KodiFileId, 2, None, None, None, None, None, None, None, None, None, None, None, track['language'], None, 40, 2, Flags))
+                SQLData.append((KodiFileId, 2, None, None, None, None, None, None, None, None, None, None, None, track['language'], None, 10, 2, Flags))
         elif utils.DatabaseFiles["video-version"] >= 148:
             for track in videostream:
-                SQLData.append((KodiFileId, 0, track['codec'], track['aspect'], track['width'], track['height'], runtime, track['stereomode'], track['language'], track['hdrtype'], None, None, None, None, track['hdrdetail'], 40, 2))
+                SQLData.append((KodiFileId, 0, track['codec'], track['aspect'], track['width'], track['height'], runtime, track['stereomode'], track['language'], track['hdrtype'], None, None, None, None, track['hdrdetail'], 10, 2))
 
             for track in audiostream:
-                SQLData.append((KodiFileId, 1, None, None, None, None, None, None, None, None, track['codec'], track['channels'], track['language'], None, None, 40, 2))
+                SQLData.append((KodiFileId, 1, None, None, None, None, None, None, None, None, track['codec'], track['channels'], track['language'], None, None, 10, 2))
 
             for track in subtitlestream:
                 if track['external'] == "0":
-                    SQLData.append((KodiFileId, 2, None, None, None, None, None, None, None, None, None, None, None, track['language'], None, 40, 2))
+                    SQLData.append((KodiFileId, 2, None, None, None, None, None, None, None, None, None, None, None, track['language'], None, 10, 2))
         elif utils.DatabaseFiles["video-version"] >= 144:
             for track in videostream:
                 SQLData.append((KodiFileId, 0, track['codec'], track['aspect'], track['width'], track['height'], runtime, track['stereomode'], track['language'], track['hdrtype'], None, None, None, None, track['hdrdetail']))
@@ -1179,23 +1223,31 @@ class VideoDatabase:
                     SQLData.append((KodiFileId, 2, None, None, None, None, None, None, None, None, None, None, None, track['language']))
 
         if not SQLData:
+            if (DeleteExisting or Compare) and not PreserveKodiStreams:
+                self.delete_streams(KodiFileId)
             return
 
-        Columns = "idFile, iStreamType, strVideoCodec, fVideoAspect, iVideoWidth, iVideoHeight, iVideoDuration, strStereoMode, strVideoLanguage, strHdrType, strAudioCodec, iAudioChannels, strAudioLanguage, strSubtitleLanguage"
-        if utils.DatabaseFiles["video-version"] >= 144:
-            Columns += ", strHdrDetail"
-        if utils.DatabaseFiles["video-version"] >= 148:
-            Columns += ", iSource, iVersion"
-        if utils.DatabaseFiles["video-version"] >= 149:
-            Columns += ", iFlags"
-        if Compare:
-            Previous = self.cursor.execute(f"SELECT {Columns} FROM streamdetails WHERE idFile = ? ORDER BY rowid", (KodiFileId,)).fetchall()
-            if Previous == SQLData:
-                return
-        Placeholders = ", ".join("?" for _ in SQLData[0])
+        Columns = self._stream_columns()
         if DeleteExisting or Compare:
-            self.delete_streams(KodiFileId)
-        self.cursor.executemany(f"INSERT INTO streamdetails({Columns}) VALUES ({Placeholders})", SQLData)
+            PreserveKodiStreams = PreserveKodiStreams and utils.DatabaseFiles["video-version"] >= 148
+            if PreserveKodiStreams:
+                self.cursor.execute("SELECT DISTINCT iStreamType FROM streamdetails "
+                                    "WHERE idFile = ? AND iSource IN (20, 30)", (KodiFileId,))
+                NativeTypes = {StreamType for StreamType, in self.cursor.fetchall()}
+                SQLData = [Stream for Stream in SQLData if Stream[1] not in NativeTypes]
+            if Compare:
+                SourceFilter = " AND (iSource IS NULL OR iSource NOT IN (20, 30))" if PreserveKodiStreams else ""
+                Previous = self.cursor.execute(f"SELECT {Columns} FROM streamdetails WHERE idFile = ?{SourceFilter} ORDER BY rowid",
+                                               (KodiFileId,)).fetchall()
+                if Previous == SQLData:
+                    return
+            if PreserveKodiStreams:
+                self.cursor.execute("DELETE FROM streamdetails WHERE idFile = ? AND (iSource IS NULL OR iSource NOT IN (20, 30))", (KodiFileId,))
+            else:
+                self.delete_streams(KodiFileId)
+        if SQLData:
+            Placeholders = ", ".join("?" for _ in SQLData[0])
+            self.cursor.executemany(f"INSERT INTO streamdetails({Columns}) VALUES ({Placeholders})", SQLData)
 
     # stacked times
     def delete_stacktimes(self, KodiFileId):

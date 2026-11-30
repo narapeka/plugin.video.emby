@@ -171,15 +171,15 @@ def needs_http_iso_alias(Path, Container):
                for Segment in Segments[:-1])
 
 
-def bluray_source(Path):
-    Path = versions.disc_source_path(Path or '')
+def proxy_media_paths(Path):
+    if not Path.startswith('http://127.0.0.1:57342/'):
+        return ()
+    from emby import metadata
+    Data = metadata.load_MetaData(urlsplit(Path.split('|', 1)[0]).path, False, False)
+    return tuple(Source[0]['Path'] for Source in Data.get('MediaSources', ()))
 
-    if Path.startswith('http://127.0.0.1:57342/'):
-        from emby import metadata
-        Data = metadata.load_MetaData(urlsplit(Path.split('|', 1)[0]).path, False, False)
-        if len(Data.get('MediaSources', ())) == 1:
-            Path = Data['MediaSources'][0][0]['Path']
 
+def normalize_media_path(Path):
     if versions.http_iso_directory(Path):
         return versions.comparable_http_path(Path)
 
@@ -194,6 +194,24 @@ def bluray_source(Path):
             Path = Path[:-len(Suffix)].rstrip('/')
             break
     return Path
+
+
+def bluray_source(Path):
+    Path = versions.disc_source_path(Path or '')
+    MediaPaths = proxy_media_paths(Path)
+    return normalize_media_path(MediaPaths[0] if len(MediaPaths) == 1 else Path)
+
+
+def stream_source_paths(Path):
+    if Path.startswith('stack://'):
+        return tuple(stream_source_paths(Part) for Part in Path[len('stack://'):].split(' , '))
+
+    Path = versions.disc_source_path(Path)
+    return frozenset(normalize_media_path(MediaPath) for MediaPath in (proxy_media_paths(Path) or (Path,)))
+
+
+def stream_source_key(EmbyId, Path):
+    return str(EmbyId), stream_source_paths(Path)
 
 
 def is_bluray_source(Path, Container):
@@ -308,6 +326,7 @@ def update_bluray_path(Item, SQLs, EmbyType):
     Item['KodiPathId'] = SQLs['video'].get_add_path(Item['KodiPath'], 'movies' if EmbyType == 'Movie' else None)
     SQLs['video'].update_file_path(Item['KodiFileId'], Item['KodiPathId'])
     SQLs['emby'].update_file_reference(Item['Id'], EmbyType, Item['KodiFileId'], Item['KodiPathId'])
+    Item['ReplaceStreamSource'] = True
     return False
 
 
@@ -1194,14 +1213,12 @@ def delete_ContentItemMetadata(KodiItemId, SQLs, KodiType, All):
     if All:
         SQLs["video"].common_db.delete_artwork(KodiItemId, KodiType)
 
-def delete_ContentItemReferences(KodiItemId, KodiFileId, SQLs, KodiType, All, DeleteStreams):
+def delete_ContentItemReferences(KodiItemId, KodiFileId, SQLs, KodiType, All):
     delete_ContentItemMetadata(KodiItemId, SQLs, KodiType, All)
     SQLs["video"].delete_bookmark(KodiFileId, 0) # Delete Chapter bookmarks
 
     if All: # Delete Resumepoints
         SQLs["video"].delete_bookmark(KodiFileId, 1)
-
-    if DeleteStreams:
         SQLs["video"].delete_streams(KodiFileId)
 
     SQLs["video"].delete_stacktimes(KodiFileId)
@@ -1214,15 +1231,36 @@ def delete_ContentItemReferences(KodiItemId, KodiFileId, SQLs, KodiType, All, De
 
 def set_VideoCommon(KodiItemId, KodiFileId, Item, SQLs, KodiType, PreserveFileState=False):
     Artwork = SQLs["video"].common_db
-    if Item.get('UpdateItem'):
+    UpdateItem = bool(Item.get('UpdateItem'))
+    if UpdateItem:
         Artwork.replace_artwork(Item['KodiArtwork'], KodiItemId, KodiType)
     else:
         Artwork.add_artwork(Item['KodiArtwork'], KodiItemId, KodiType)
     SQLs["video"].add_countries_and_links(Item['ProductionLocations'], KodiItemId, KodiType)
 
     if not PreserveFileState:
-        SQLs["video"].add_bookmarks(KodiFileId, Item['KodiRunTimeTicks'], Item['MediaSources'][0]['KodiChapters'])
-        SQLs["video"].add_streams(KodiFileId, Item['MediaSources'][0]['KodiStreams']['Video'], Item['MediaSources'][0]['KodiStreams']['Audio'], Item['MediaSources'][0]['KodiStreams']['Subtitle'], Item['KodiRunTimeTicks'], DeleteExisting=bool(Item.get('UpdateItem')))
+        Sources = Item['MediaSources']
+        Source = Sources[0]
+        SQLs["video"].add_bookmarks(KodiFileId, Item['KodiRunTimeTicks'], Source['KodiChapters'])
+        PreserveKodiStreams = not Item.get('ReplaceStreamSource')
+        if UpdateItem and PreserveKodiStreams:
+            OldPath = Item.get('EmbyFolder')
+            NewPath = Item.get('Path')
+            SourcePath = Source.get('Path')
+            MultipleSources = len(Sources) > 1
+            StackedFilename = Item.get('KodiStackedFilename')
+            if SourcePath and (OldPath != NewPath or SourcePath != NewPath or MultipleSources or StackedFilename):
+                KodiPath = SQLs["video"].get_file_path(KodiFileId)
+                OldPath = KodiPath or OldPath
+                NewPath = SourcePath
+                if KodiPath and (MultipleSources or StackedFilename):
+                    NewPath = StackedFilename or Item.get('KodiFullPath') or SourcePath
+            if OldPath and NewPath and OldPath != NewPath:
+                PreserveKodiStreams = stream_source_paths(OldPath) == stream_source_paths(NewPath)
+        Streams = Source['KodiStreams']
+        SQLs["video"].add_streams(KodiFileId, Streams['Video'], Streams['Audio'], Streams['Subtitle'],
+                                 Item['KodiRunTimeTicks'], DeleteExisting=UpdateItem,
+                                 PreserveKodiStreams=PreserveKodiStreams)
 
         if "KodiStackTimes" in Item:
             SQLs["video"].add_stacktimes(KodiFileId, Item['KodiStackTimes'])
@@ -1231,7 +1269,7 @@ def delete_ContentItem(KodiItemId, KodiFileId, Item, SQLs, KodiType, EmbyType, *
     Delete = SQLs['emby'].remove_item(Item['Id'], EmbyType, Item['LibraryId'], RebuildingMovie=RebuildingMovie)
 
     if Delete and KodiItemId:  # KodiItemId can be None for multiversion content
-        delete_ContentItemReferences(KodiItemId, KodiFileId, SQLs, KodiType, True, True)
+        delete_ContentItemReferences(KodiItemId, KodiFileId, SQLs, KodiType, True)
 
     return Delete
 
@@ -1737,7 +1775,7 @@ def validate_FavoriteImage(Item):
         Item['KodiArtwork']['favourite'] = None
 
 
-def add_multiversion(Item, EmbyType, Library, SQLs, EmbyMusicArtistIds, EmbyMusicGenreIds):
+def add_multiversion(Item, EmbyType, Library, SQLs, EmbyMusicArtistIds, EmbyMusicGenreIds, RebuiltStreams=None):
     MediaSources = Item['MediaSources']
     if len(MediaSources) == 1 and MediaSources[0].get('Type') == "Default":
         return
@@ -1745,6 +1783,8 @@ def add_multiversion(Item, EmbyType, Library, SQLs, EmbyMusicArtistIds, EmbyMusi
     PlaybackSources = versions.sort_sources(MediaSources)
     PreferredSourceId = PlaybackSources[0]['Id']
     MovieDefault = None
+    if EmbyType == "Movie" and RebuiltStreams is None:
+        RebuiltStreams = {}
 
     for MediaSource in PlaybackSources:
         if MediaSource['Type'] == "Default":
@@ -1786,6 +1826,11 @@ def add_multiversion(Item, EmbyType, Library, SQLs, EmbyMusicArtistIds, EmbyMusi
 
             # Remove old Kodi video-db references
             if ItemReferenced['KodiItemId'] and (str(Item['KodiItemId']) != str(ItemReferenced['KodiItemId']) or str(Item['KodiFileId']) != str(ItemReferenced['KodiFileId'])):
+                if EmbyType == "Movie":
+                    Streams = SQLs["video"].get_authoritative_streams(ItemReferenced['KodiFileId'])
+                    if Streams:
+                        OldPath = SQLs["video"].get_file_path(ItemReferenced['KodiFileId']) or ItemDatas[5]
+                        RebuiltStreams[stream_source_key(EmbyId, OldPath)] = Streams
                 delete_ContentItem(ItemReferenced['KodiItemId'], ItemReferenced['KodiFileId'], ItemReferenced, SQLs, utils.EmbyTypeMapping[EmbyType], EmbyType)
 
                 if SQLs['video']: # Video database is unavailable for audio-only synchronization.
@@ -1815,6 +1860,9 @@ def add_multiversion(Item, EmbyType, Library, SQLs, EmbyMusicArtistIds, EmbyMusi
             SQLs["video"].add_streams(ItemReferenced['KodiFileId'], MediaSource['KodiStreams']['Video'], MediaSource['KodiStreams']['Audio'], MediaSource['KodiStreams']['Subtitle'], MediaSource['KodiRunTimeTicks'], DeleteExisting=False)
             SQLs["video"].common_db.add_artwork(ItemReferenced['KodiArtwork'], ItemReferenced['KodiFileId'], "videoversion")
             SQLs["video"].add_movie_version(Item['KodiItemId'], ItemReferenced['KodiFileId'], ItemReferenced['KodiPathId'], ItemReferenced['KodiFilename'], ItemReferenced['KodiDateCreated'], ItemReferenced['KodiStackedFilename'], MediaSource['Name'], "movie", "regular")
+            if RebuiltStreams:
+                SQLs["video"].restore_authoritative_streams(ItemReferenced['KodiFileId'],
+                    RebuiltStreams.pop(stream_source_key(EmbyId, MediaSource['Path']), ()))
             SQLs['emby'].add_reference_movie(ItemReferenced['Id'], Item['LibraryId'], Item['KodiItemId'], ItemReferenced['KodiFileId'], ItemReferenced['PresentationUniqueKey'], MediaSource['Path'], ItemReferenced['KodiPathId'], Item['TmdbId'])
 
             if MediaSource['Id'] == PreferredSourceId:
