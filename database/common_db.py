@@ -1,5 +1,15 @@
 from helper import utils
 
+
+def join_media_path(Path, Filename):
+    if Filename.startswith(("stack://", "plugin://")):
+        return Filename
+    if "://" in Path:
+        Folder, Separator, Options = Path.partition("|")
+        return Folder + Filename + Separator + Options
+    return Path + Filename
+
+
 class CommonDatabase:
     def __init__(self, cursor):
         self.cursor = cursor

@@ -459,10 +459,6 @@ msgctxt "#33696"
 msgid "Access denied"
 msgstr "拒绝访问"
 
-msgctxt "#33714"
-msgid "HTTP media connection timeout"
-msgstr "HTTP 媒体连接超时"
-
 msgctxt "#33718"
 msgid "Local web service workers"
 msgstr "网络服务线程数"

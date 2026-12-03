@@ -389,7 +389,7 @@ def set_path_filename(Item, ServerId, MediaSource, isDynamic=False):
 
     Item['KodiPath'] = Path
 
-    # Addonmode replace filextensions
+    # Replace the .strm extension with the media container extension.
     if Item['KodiPath'].endswith('.strm') and 'Container' in Item:
         Item['KodiPath'] = Item['KodiPath'][:-5]
 
@@ -548,34 +548,27 @@ def set_path_filename(Item, ServerId, MediaSource, isDynamic=False):
             MetaFolder += f"-{MetadataSub}"
 
         if Item['Type'] == "Series":
-            Item['KodiPathParent'] = f"{utils.AddonModePath}{Dynamic}tvshows/{ServerId}/{Item['LibraryId']}/"
-            Item['KodiPath'] = f"{utils.AddonModePath}{Dynamic}tvshows/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/"
+            Item['KodiPathParent'] = f"{utils.ProxyBaseUrl}{Dynamic}tvshows/{ServerId}/{Item['LibraryId']}/"
+            Item['KodiPath'] = f"{utils.ProxyBaseUrl}{Dynamic}tvshows/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/"
         elif Item['Type'] == "Episode":
-            Item['KodiPath'] = f"{utils.AddonModePath}{Dynamic}tvshows/{ServerId}/{Item['LibraryId']}/{Item['SeriesId']}/{Item['Id']}/{MetaFolder}/"
+            Item['KodiPath'] = f"{utils.ProxyBaseUrl}{Dynamic}tvshows/{ServerId}/{Item['LibraryId']}/{Item['SeriesId']}/{Item['Id']}/{MetaFolder}/"
         elif Item['Type'] == "Movie":
-            Item['KodiPath'] = f"{utils.AddonModePath}{Dynamic}movies/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/{MetaFolder}/"
+            Item['KodiPath'] = f"{utils.ProxyBaseUrl}{Dynamic}movies/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/{MetaFolder}/"
         elif Item['Type'] == "Video":
-            Item['KodiPath'] = f"{utils.AddonModePath}{Dynamic}video/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/{MetaFolder}/"
+            Item['KodiPath'] = f"{utils.ProxyBaseUrl}{Dynamic}video/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/{MetaFolder}/"
         elif Item['Type'] == "MusicVideo":
-            Item['KodiPath'] = f"{utils.AddonModePath}{Dynamic}musicvideos/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/{MetaFolder}/"
+            Item['KodiPath'] = f"{utils.ProxyBaseUrl}{Dynamic}musicvideos/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/{MetaFolder}/"
         elif Item['Type'] == "Audio":
-            Item['KodiPath'] = f"http://127.0.0.1:57342/{Dynamic}audio/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/{MetaFolder}/"
+            Item['KodiPath'] = f"{utils.ProxyBaseUrl}{Dynamic}audio/{ServerId}/{Item['LibraryId']}/0/{Item['Id']}/{MetaFolder}/"
 
     Item['KodiFullPath'] = f"{Item['KodiPath']}{Item['KodiFilename']}"
 
-    if Item['KodiPath'].startswith("http://127.0.0.1:57342/"):
-        Item['KodiFullPath'] += "|redirect-limit=1000&failonerror=false"
-        Item['KodiPath'] += "|redirect-limit=1000&failonerror=false"
+    if Item['KodiPath'].startswith(utils.ProxyBaseUrl):
+        Item['KodiFullPath'] += utils.PlaybackUrlOptions
+        Item['KodiPath'] += utils.PlaybackUrlOptions
 
         if 'KodiPathParent' in Item:
-            Item['KodiPathParent'] += "|redirect-limit=1000&failonerror=false"
-
-    if isHttpByEmby:
-        Item['KodiPath'] = f'{Item["KodiPath"].replace("|redirect-limit=1000&failonerror=false", "")}|redirect-limit=1000&failonerror=false&connection-timeout={utils.httpConnectionTimeout}'
-        Item['KodiFullPath'] = f'{Item["KodiFullPath"].replace("|redirect-limit=1000&failonerror=false", "")}|redirect-limit=1000&failonerror=false&connection-timeout={utils.httpConnectionTimeout}'
-
-        if 'KodiPathParent' in Item:
-            Item['KodiPathParent'] = f'{Item["KodiPathParent"].replace("|redirect-limit=1000&failonerror=false", "")}|redirect-limit=1000&failonerror=false&connection-timeout={utils.httpConnectionTimeout}'
+            Item['KodiPathParent'] += utils.PlaybackUrlOptions
 
 # Detect Multipart videos
 def set_multipart(Item, Library):
@@ -616,7 +609,7 @@ def set_multipart(Item, Library):
 
             Item['KodiStackedFilename'] = f"stack://{' , '.join(StackedFilenames)}"
             Item['KodiStackTimes'] = ','.join(StackedKodiRunTimeTicks)
-            Item['KodiPath'] = utils.AddonModePath
+            Item['KodiPath'] = utils.ProxyBaseUrl
 
 def set_streams(Item):
     if 'MediaSources' not in Item or not Item['MediaSources']:

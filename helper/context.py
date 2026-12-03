@@ -40,10 +40,10 @@ def multiversion(Path=""):
     if Path.startswith("stack://"):
         Path = Path[len("stack://"):].split(" , ", 1)[0]
 
-    if not Path.startswith(utils.AddonModePath):
+    if not Path.startswith(utils.ProxyBaseUrl):
         return
 
-    Payload = Path[len(utils.AddonModePath) - 1:].split('|', 1)[0]
+    Payload = Path[len(utils.ProxyBaseUrl) - 1:].split('|', 1)[0]
     MetaData = metadata.load_MetaData(Payload, False, False)
     if not MetaData or len(MetaData['MediaSources']) < 2:
         return

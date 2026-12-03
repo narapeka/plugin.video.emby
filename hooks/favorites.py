@@ -277,18 +277,19 @@ def get_Favorites():
     return {"Favorites": [], "Path": [], "Filtered": [], "Identity": [], "Title": [], "ImageUrl": []}
 
 def filter_path(Path):
-    PathPos = Path.find("?")
-
-    if PathPos != -1:
-        Path = Path[:PathPos]
-
-    return Path
+    ProxyPrefixes = ("http://127.0.0.1:57342/", "dav://127.0.0.1:57342/")
+    if Path.startswith("stack://") and Path[len("stack://"):].startswith(ProxyPrefixes):
+        Parts = Path[len("stack://"):].split(" , ")
+        return "stack://" + " , ".join(filter_path(Part) for Part in Parts)
+    if Path.startswith(ProxyPrefixes):
+        Path = Path.partition("|")[0]
+    return Path.partition("?")[0]
 
 def emby_proxy_identity(Path):
     if not Path or Path.startswith("stack://"):
         return None
 
-    BasePath = filter_path(Path).split("|", 1)[0]
+    BasePath = filter_path(Path)
     if BasePath.startswith("http://127.0.0.1:57342/"):
         Rest = BasePath[len("http://127.0.0.1:57342/"):]
     elif BasePath.startswith("dav://127.0.0.1:57342/"):
@@ -476,8 +477,8 @@ def clear_reset_favorites(ServerIds):
 
     for Favorite, Path, Image in zip(Favorites["Favorites"], Favorites["Path"], Favorites["ImageUrl"]):
         Path = filter_path(Path)
-        if (Path.startswith((utils.AddonModePath, "stack://" + utils.AddonModePath, "plugin://plugin.service.emby-next-gen/", "library://video/emby_", "library://music/emby_"))
-                or Image.startswith((utils.AddonModePath, "image://emby@dav%3A%2F%2F127.0.0.1%3A57342", "image://epg@dav%3A%2F%2F127.0.0.1%3A57342"))
+        if (Path.startswith((utils.ProxyBaseUrl, "stack://" + utils.ProxyBaseUrl, "plugin://plugin.service.emby-next-gen/", "library://video/emby_", "library://music/emby_"))
+                or Image.startswith((utils.ProxyBaseUrl, "image://emby@dav%3A%2F%2F127.0.0.1%3A57342", "image://epg@dav%3A%2F%2F127.0.0.1%3A57342"))
                 or (Path.startswith((utils.PlaylistPathMusic, utils.PlaylistPathVideo)) and utils.is_emby_playlist(Path.rsplit("/", 1)[-1]))):
             send_favorite({**Favorite, "thumbnail": Image}, DuringReset=True)
             continue

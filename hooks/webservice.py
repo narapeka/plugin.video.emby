@@ -561,7 +561,7 @@ def serve_episode_version(client, Method, Request):
 
     Payload = MetaData['Payload'].rsplit('/', 1)[0] + '/stream'
     Selection = f"{metadata.EpisodeMediaPrefix}{uuid.uuid4().hex}/{Source['Id'].encode('utf-8').hex()}{Payload}"
-    PlaybackPath = f"http://127.0.0.1:57342{Selection}|redirect-limit=1000&connection-timeout={utils.httpConnectionTimeout}"
+    PlaybackPath = f"{utils.ProxyBaseUrl}{Selection[1:]}{utils.PlaybackUrlOptions}"
 
     send_episode_json(client, {'path': PlaybackPath})
 
@@ -817,7 +817,7 @@ def play_selected_version(MetaData, client, SelectionIndex, VersionContext):
 
     if Source.get('HttpIsoRecord'):
         Payload = metadata.selected_iso_payload(MetaData['Payload'], Source['HttpIsoRecord'])
-        PlaybackPath = f"{utils.AddonModePath}{Payload[1:]}|redirect-limit=1000&failonerror=false&connection-timeout={utils.httpConnectionTimeout}"
+        PlaybackPath = f"{utils.ProxyBaseUrl}{Payload[1:]}{utils.PlaybackUrlOptions}"
         return LoadISO(MetaData, client, PlaybackPath)
 
     LowerPath = Source['Path'].lower()

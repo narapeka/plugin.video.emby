@@ -83,10 +83,10 @@ LibraryIndependentProgress = False
 Dialog = xbmcgui.Dialog()
 WizardCompleted = True
 sslverify = False
-AddonModePath = "http://127.0.0.1:57342/"
+ProxyBaseUrl = "http://127.0.0.1:57342/"
+PlaybackUrlOptions = "|redirect-limit=1000"
 TranslationsCached = {}
 FavoriteQueue = None
-httpConnectionTimeout = 5
 WebserviceWorkers = 5
 maxnodeitems = 25
 SyncLockCondition = threading.Condition(threading.Lock())
@@ -374,7 +374,11 @@ def get_MimeType(Path):
     if not Path:
         return "", "unknown"
 
-    p = Path.lower().replace("|redirect-limit=1000&failonerror=false", "").replace("|seekable=0&failonerror=false&verifypeer=false", "").replace("%7Credirect-limit%3D1000%26failonerror%3Dfalse", "")
+    if Path.startswith("stack://"):
+        Path = Path[len("stack://"):].rsplit(" , ", 1)[-1]
+    if "://" in Path:
+        Path = Path.partition("|")[0]
+    p = Path.lower()
 
     if p.endswith(".jpg") or p.endswith(".jpeg") or p.endswith(".jpe") or p.endswith(".jfif"):
         return "image/jpeg", "jpg"
@@ -1015,7 +1019,6 @@ def InitSettings():
     load_settings_int('displayMessage')
     load_settings_int('startupDelay')
     load_settings_int('curltimeouts')
-    load_settings_int('httpConnectionTimeout')
     load_settings_int('WebserviceWorkers')
     load_settings_int('maxnodeitems')
     load_settings_bool('sslverify')

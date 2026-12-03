@@ -215,10 +215,7 @@ class VideoDatabase:
                             Image = ArtworkData[0]
                             break
 
-                    if DataPath[0].endswith('|redirect-limit=1000&failonerror=false'):
-                        return f"{DataPath[0].replace('|redirect-limit=1000&failonerror=false', '')}{DataFile[1]}|redirect-limit=1000&failonerror=false", Image, ItemData[0]
-
-                    return f"{DataPath[0]}{DataFile[1]}", Image, ItemData[0]
+                    return common_db.join_media_path(DataPath[0], DataFile[1]), Image, ItemData[0]
 
         return "", "", ""
 
@@ -324,13 +321,7 @@ class VideoDatabase:
                 AND videoversion.media_type = 'movie' AND videoversion.itemType = ?""",
                             (KodiItemId, KodiFileId, VideoversionTypes["regular"]))
         Row = self.cursor.fetchone()
-        if not Row:
-            return ""
-        Path, Filename = Row
-        if Filename.startswith(("stack://", "plugin://")):
-            return Filename
-        Folder, Separator, Options = Path.partition("|")
-        return Folder + Filename + Separator + Options
+        return common_db.join_media_path(*Row) if Row else ""
 
     def update_movie_version(self, KodiItemId, KodiFileId, KodiPathId, Path, Filename, DateCreated, KodiStackedFilename, VersionName):
         self.update_file(KodiFileId, DateCreated, Filename, KodiStackedFilename)
@@ -367,10 +358,7 @@ class VideoDatabase:
             return {}
 
         if not PathAndFilename:
-            if MovieData[16].endswith('|redirect-limit=1000&failonerror=false'):
-                PathAndFilename = f"{MovieData[16].replace('|redirect-limit=1000&failonerror=false', '')}{MovieData[27]}|redirect-limit=1000&failonerror=false"
-            else:
-                PathAndFilename = f"{MovieData[16]}{MovieData[27]}"
+            PathAndFilename = common_db.join_media_path(MovieData[16], MovieData[27])
 
         Artwork = self.common_db.get_artwork(KodiItemId, "movie", "")
         Artwork.update(self.common_db.get_artwork(MovieData[30], "set", "set."))
@@ -450,10 +438,7 @@ class VideoDatabase:
             return {}
 
         if not PathAndFilename:
-            if MusicVideoData[11].endswith('|redirect-limit=1000&failonerror=false'):
-                PathAndFilename = f"{MusicVideoData[11].replace('|redirect-limit=1000&failonerror=false', '')}{MusicVideoData[12]}|redirect-limit=1000&failonerror=false"
-            else:
-                PathAndFilename = f"{MusicVideoData[11]}{MusicVideoData[12]}"
+            PathAndFilename = common_db.join_media_path(MusicVideoData[11], MusicVideoData[12])
 
         Artwork = self.common_db.get_artwork(KodiItemId, "musicvideo", "")
         People = self.get_people_artwork(KodiItemId, "musicvideo")
@@ -753,10 +738,7 @@ class VideoDatabase:
             return {}
 
         if not PathAndFilename:
-            if EpisodeData[17].endswith('|redirect-limit=1000&failonerror=false'):
-                PathAndFilename = f"{EpisodeData[17].replace('|redirect-limit=1000&failonerror=false', '')}{EpisodeData[19]}|redirect-limit=1000&failonerror=false"
-            else:
-                PathAndFilename = f"{EpisodeData[17]}{EpisodeData[19]}"
+            PathAndFilename = common_db.join_media_path(EpisodeData[17], EpisodeData[19])
 
         People = self.get_people_artwork(KodiItemId, "episode")
         People += self.get_people_artwork(EpisodeData[29], "tvshow")
@@ -804,12 +786,7 @@ class VideoDatabase:
         self.cursor.execute("SELECT path.strPath, files.strFilename FROM files JOIN path USING(idPath) WHERE files.idFile = ?",
                             (KodiFileId,))
         File = self.cursor.fetchone()
-        if not File:
-            return ""
-        if File[1].startswith(("stack://", "plugin://")):
-            return File[1]
-        Folder, Separator, Options = File[0].partition("|")
-        return Folder + File[1] + Separator + Options
+        return common_db.join_media_path(*File) if File else ""
 
     def add_file(self, idPath, Filename, dateAdded, KodiFileId, KodiStackedFilename):
         if KodiStackedFilename:
@@ -1678,21 +1655,21 @@ class VideoDatabase:
 
 
     def enable_fresh_path_fastpath(self):
-        AddonPrefix = getattr(utils, "AddonModePath", "")
-        if not AddonPrefix:
+        ProxyPrefix = getattr(utils, "ProxyBaseUrl", "")
+        if not ProxyPrefix:
             self._FreshPathTable = False
             return
-        DynamicPrefix = f"{AddonPrefix}dynamic/"
+        DynamicPrefix = f"{ProxyPrefix}dynamic/"
         self.cursor.execute(
             "SELECT 1 FROM path WHERE substr(strPath, 1, ?) = ? AND substr(strPath, 1, ?) != ? LIMIT 1",
-            (len(AddonPrefix), AddonPrefix, len(DynamicPrefix), DynamicPrefix),
+            (len(ProxyPrefix), ProxyPrefix, len(DynamicPrefix), DynamicPrefix),
         )
         self._FreshPathTable = self.cursor.fetchone() is None
 
     @staticmethod
-    def _is_unique_addon_path(Path):
-        AddonPrefix = getattr(utils, "AddonModePath", "")
-        if not AddonPrefix or not Path or not Path.startswith(AddonPrefix):
+    def _is_unique_proxy_path(Path):
+        ProxyPrefix = getattr(utils, "ProxyBaseUrl", "")
+        if not ProxyPrefix or not Path or not Path.startswith(ProxyPrefix):
             return False
         Base = Path.partition("|")[0]
         if not Base.endswith("/"):
@@ -1705,8 +1682,8 @@ class VideoDatabase:
                 and Parts[2].isdigit() and Parts[2] != "0")
 
     def get_add_path(self, Path, MediaType, LinkId=None):
-        IsUniqueAddon = self._is_unique_addon_path(Path)
-        if IsUniqueAddon and self.__dict__.get("_FreshPathTable"):
+        IsUniqueProxyPath = self._is_unique_proxy_path(Path)
+        if IsUniqueProxyPath and self.__dict__.get("_FreshPathTable"):
             KodiPathId = self._next_id("path", "idPath")
 
             if MediaType:
@@ -1717,7 +1694,7 @@ class VideoDatabase:
             return KodiPathId
 
         Cache = self.__dict__.setdefault("_PathIds", {})
-        if not IsUniqueAddon:
+        if not IsUniqueProxyPath:
             Cached = Cache.get(Path)
             if Cached is not None:
                 return Cached
@@ -1735,7 +1712,7 @@ class VideoDatabase:
             else:
                 self.cursor.execute("INSERT INTO path(idPath, strPath, strContent, strScraper, noUpdate, idParentPath) VALUES (?, ?, ?, ?, ?, ?)", (KodiPathId, Path, MediaType, None, 1, LinkId))
 
-        if not IsUniqueAddon:
+        if not IsUniqueProxyPath:
             if len(Cache) >= 32768:
                 Cache.clear()
             Cache[Path] = KodiPathId

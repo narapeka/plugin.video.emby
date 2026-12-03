@@ -162,19 +162,6 @@
                     </control>
                 </setting>
 
-                <setting id="httpConnectionTimeout" type="integer" label="33714" help="">
-                    <level>1</level>
-                    <default>5</default>
-                    <constraints>
-                        <minimum>0</minimum>
-                        <step>1</step>
-                        <maximum>15</maximum>
-                    </constraints>
-                    <control type="slider" format="integer">
-                        <popup>false</popup>
-                    </control>
-                </setting>
-
                 <setting id="WebserviceWorkers" type="integer" label="33718" help="33719">
                     <level>1</level>
                     <default>5</default>
