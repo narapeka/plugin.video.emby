@@ -131,7 +131,7 @@ def PlayerCommands():
                 SkipIntroJumpDone = False
                 SkipCreditsJumpDone = False
 
-                # 3D, ISO etc. content from webserverice (addon mode)
+                # Remove the playlist entry replaced by the local proxy, such as for ISO playback.
                 if PlaylistRemoveItem != -1 and not EpisodeSelection:
                     playerops.RemovePlaylistItem(1, PlaylistRemoveItem)
                 PlaylistRemoveItem = -1
@@ -148,10 +148,10 @@ def PlayerCommands():
                     if ForceStopKodiId == KodiId:
                         ForceStopKodiId = 0
                     webservice.start_selected_episode(EpisodeSelection)
-                    isAddonContent, EmbyType, MediaSources = True, 'Episode', []
+                    isProxyPlayback, EmbyType, MediaSources = True, 'Episode', []
                 else:
                     SelectedVersion = QueuedPlayingItem.get('SelectedVersion')
-                    EmbyId, isAddonContent, isDynamic, EmbyType, MediaSources, CachedItem = find_EmbyContent(FullPath, KodiId, KodiType)
+                    EmbyId, isProxyPlayback, isDynamic, EmbyType, MediaSources, CachedItem = find_EmbyContent(FullPath, KodiId, KodiType)
 
                 if PlayingItem["EmbySessionData"] and 'ItemId' in PlayingItem["EmbySessionData"]:
                     cache.update_userdata_Kodi(str(PlayingItem["EmbySessionData"]['ItemId']), PlayingItem["EmbyServer"].ServerData['ServerId'], PlayingItem["EmbySessionData"]['PositionTicks'] / 10000000.0, utils.currenttime(), None, PlayingItem["EmbySessionData"]['RunTimeTicks'] / 10000000.0, None)
@@ -161,7 +161,7 @@ def PlayerCommands():
                     versions.clear_choice()
 
                 # Playback outside the loopback URL (disc or redirected HTTP)
-                if not isAddonContent:
+                if not isProxyPlayback:
                     VersionContext = get_version_context(QueuedPlayingItem['EmbyServer'].ServerData['ServerId'], EmbyId, KodiType, CachedItem) if MediaSources and QueuedPlayingItem else None
                     RememberedIndex = versions.recall_choice(MediaSources, VersionContext)
                     # Multiversion selection
@@ -785,7 +785,7 @@ def get_version_context(ServerId, EmbyId, KodiType, Item=None):
 
 def selected_episode(Path):
     Path = versions.disc_source_path(Path)
-    Prefix = utils.AddonModePath
+    Prefix = utils.ProxyBaseUrl
     if Path.startswith(Prefix):
         MetaData = metadata.load_selected_episode(Path[len(Prefix) - 1:])
     else:
@@ -837,16 +837,15 @@ def find_EmbyContent(FullPath, KodiId, KodiType):
     if not CachedItem:
         CachedItem = cache.get_ItemByPath(FullPathMod)
 
-    isAddonContent = FullPathMod.startswith("http://127.0.0.1:57342/")
+    isProxyPlayback = FullPathMod.startswith("http://127.0.0.1:57342/")
 
     # happens for m3u playlists and other special content. Kodi does not recognize it's own content even it's in Kodi's database. Check if KodiId is available from addon's database
     # Player's ListItem must be updated
     if not CachedItem and not KodiId:
-        # Addon mode
-        if isAddonContent: # e.g. playlists played
+        if isProxyPlayback: # e.g. playlists played
             # QueuedPlayingItem is fully loaded at this point by webservice.py
             if not QueuedPlayingItem: # Playback was stopped, before
-                return 0, isAddonContent, isDynamic, "", [], {}
+                return 0, isProxyPlayback, isDynamic, "", [], {}
 
             EmbyId = QueuedPlayingItem["EmbySessionData"]['ItemId']
             KodiType = QueuedPlayingItem["KodiType"]
@@ -866,7 +865,7 @@ def find_EmbyContent(FullPath, KodiId, KodiType):
                     dbio.DBCloseRO(ServerId, "onAVStarted")
 
                     if not EmbyType or ServerId not in utils.EmbyServers:
-                        return 0, isAddonContent, isDynamic, "", [], {}
+                        return 0, isProxyPlayback, isDynamic, "", [], {}
 
                     KodiType = utils.EmbyTypeMapping[EmbyType]
                     ActiveSource = versions.playing_source(MediaSources, FullPathMod)
@@ -904,7 +903,7 @@ def find_EmbyContent(FullPath, KodiId, KodiType):
 
                 dbio.DBCloseRO(ServerId, "onAVStarted")
             else: # not found
-                return 0, isAddonContent, isDynamic, "", [], {}
+                return 0, isProxyPlayback, isDynamic, "", [], {}
 
             if KodiType == 'episode':
                 videodb = dbio.DBOpenRO("video", "find_EmbyContent")
@@ -929,9 +928,9 @@ def find_EmbyContent(FullPath, KodiId, KodiType):
 
             if 'ListItem' in KodiItem and not playerops.UpdateInfoTag(KodiItem['ListItem']):
                 xbmc.log("EMBY.helper.player: UpdateInfoTag failed 1", xbmc.LOGERROR)
-                return 0, isAddonContent, isDynamic, "", [], {}
+                return 0, isProxyPlayback, isDynamic, "", [], {}
 
-            return EmbyId, isAddonContent, isDynamic, EmbyType, MediaSources, {}
+            return EmbyId, isProxyPlayback, isDynamic, EmbyType, MediaSources, {}
 
     # found cached item (dynamic content)
     if CachedItem and "ServerId" in CachedItem and "Type" in CachedItem and CachedItem["ServerId"] in utils.EmbyServers:
@@ -994,11 +993,11 @@ def find_EmbyContent(FullPath, KodiId, KodiType):
                 "SubtitleIndexKodi": 0
             }
 
-        return CachedItem['Id'], isAddonContent, isDynamic, EmbyType, MediaSources, CachedItem
+        return CachedItem['Id'], isProxyPlayback, isDynamic, EmbyType, MediaSources, CachedItem
 
     # Playback outside the loopback URL, not cached but with a KodiId
     # QueuedPlayingItem is not set at this point, needs to be updated
-    if not isAddonContent and KodiId and not EmbyId:
+    if not isProxyPlayback and KodiId and not EmbyId:
         # KodiId available but no EmbyId. This is synced content played from Kodi's database. Try to load via KodiId from addon's database
         for ServerId, EmbyServer in list(utils.EmbyServers.items()):
             embydb = dbio.DBOpenRO(ServerId, "onAVStarted")
@@ -1013,7 +1012,7 @@ def find_EmbyContent(FullPath, KodiId, KodiType):
             dbio.DBCloseRO(ServerId, "onAVStarted")
 
             if not EmbyType or ServerId not in utils.EmbyServers:
-                return 0, isAddonContent, isDynamic, "", [], {}
+                return 0, isProxyPlayback, isDynamic, "", [], {}
 
             KodiType = utils.EmbyTypeMapping[EmbyType]
             ActiveSource = versions.playing_source(MediaSources, FullPathMod, MediaSourceId)
@@ -1047,11 +1046,11 @@ def find_EmbyContent(FullPath, KodiId, KodiType):
                 "SubtitleEnabled": False,
                 "SubtitleIndexKodi": 0
             }
-            return EmbyId, isAddonContent, isDynamic, EmbyType, MediaSources, {}
+            return EmbyId, isProxyPlayback, isDynamic, EmbyType, MediaSources, {}
 
-        return 0, isAddonContent, isDynamic, "", [], {}
+        return 0, isProxyPlayback, isDynamic, "", [], {}
 
-    return 0, isAddonContent, isDynamic, "", [], {}
+    return 0, isProxyPlayback, isDynamic, "", [], {}
 
 def start_EmbyPlayback():
     global TrackerPaused

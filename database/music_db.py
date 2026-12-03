@@ -327,10 +327,7 @@ class MusicDatabase:
             Track = None
             Disc = None
 
-        if SongData[10].endswith('|redirect-limit=1000&failonerror=false'):
-            Pathandfilename = f"{SongData[10].replace('|redirect-limit=1000&failonerror=false', '')}{SongData[12]}|redirect-limit=1000&failonerror=false"
-        else:
-            Pathandfilename = f"{SongData[10]}{SongData[12]}"
+        Pathandfilename = common_db.join_media_path(SongData[10], SongData[12])
 
         return {'KodiMetadataMediatype': "song", "KodiMetadataDBID": KodiId, 'KodiMetadataArtist': SongData[0], 'KodiMetadataGenre': SongData[1], 'KodiMetadataTitle': SongData[2], 'KodiMetadataTrack': Track, 'KodiMetadataDisc': Disc, 'KodiMetadataDuration': SongData[4], 'KodiMetadataReleasedate': SongData[5], 'KodiMetadataYear': utils.convert_to_local(SongData[5], False, True), 'KodiMetadataMusicbrainztrackId': SongData[6], 'KodiMetadataPlaycount': SongData[7], 'KodiMetadataComment': SongData[8], 'KodiMetadataAlbum': SongData[9], 'KodiMetadataPath': SongData[10], 'KodiMetadataAlbumartists': SongData[11], 'KodiMetadataPathandfilename': Pathandfilename, 'KodiMetadataProperties': {'IsFolder': 'false', 'IsPlayable': 'true'}, 'KodiMetadataArtwork': Artwork, 'KodiMetadataCommunityRating': SongData[13], 'KodiMetadataSongVideoURL': SongData[14], 'KodiMetadataPlaybackPositionTicks': 0,'KodiMetadataLastplayed': SongData[15]}
 
@@ -437,8 +434,7 @@ class MusicDatabase:
                 if ArtworkData:
                     Thumbnail = ArtworkData[0]
 
-                Folder, Separator, Options = DataPath[0].partition("|")
-                return f"{Folder}{ItemData[2]}{Separator}{Options}", Thumbnail, ItemData[1]
+                return common_db.join_media_path(DataPath[0], ItemData[2]), Thumbnail, ItemData[1]
 
         return "", "", ""
 

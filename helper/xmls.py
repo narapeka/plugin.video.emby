@@ -292,8 +292,8 @@ def advanced_settings(CurlTimeout=None):
 def reset_configuration():
     sources = {
         "files": ("kodi.emby.tv", "http://kodi.emby.tv"),
-        "video": ("emby-for-kodi-next-gen-addon-video", utils.AddonModePath),
-        "music": ("emby-for-kodi-next-gen-addon-music", utils.AddonModePath),
+        "video": ("emby-for-kodi-next-gen-addon-video", utils.ProxyBaseUrl),
+        "music": ("emby-for-kodi-next-gen-addon-music", utils.ProxyBaseUrl),
     }
     rules = {
         "network/curlclienttimeout": str(utils.curltimeouts),
@@ -301,9 +301,9 @@ def reset_configuration():
         "musiclibrary/dateadded": "0",
         "video/excludefromlisting/regexp": r"^http:\/\/127.0.0.1:57342(?!.*(dynamic|musicvideo|tvshows|video|movies))",
         "audio/excludefromlisting/regexp": r"^http:\/\/127.0.0.1:57342(?!.*(dynamic|audio))",
-        "video/excludefromscan/regexp": utils.AddonModePath,
-        "video/excludetvshowsfromscan/regexp": utils.AddonModePath,
-        "audio/excludefromscan/regexp": utils.AddonModePath,
+        "video/excludefromscan/regexp": utils.ProxyBaseUrl,
+        "video/excludetvshowsfromscan/regexp": utils.ProxyBaseUrl,
+        "audio/excludefromscan/regexp": utils.ProxyBaseUrl,
     }
 
     changes = []

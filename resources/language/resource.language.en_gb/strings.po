@@ -459,10 +459,6 @@ msgctxt "#33696"
 msgid "Access denied"
 msgstr ""
 
-msgctxt "#33714"
-msgid "HTTP media connection timeout"
-msgstr ""
-
 msgctxt "#33718"
 msgid "Local web service workers"
 msgstr ""
