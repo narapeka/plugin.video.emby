@@ -2,6 +2,7 @@ import threading
 import uuid
 import json
 import xbmc
+import xbmcgui
 from database import dbio
 from emby import listitem, metadata, httpcache
 from core import common
@@ -37,6 +38,15 @@ ForceStopKodiId = 0
 ForceStopCondition = threading.Condition(threading.Lock())
 ProgressBarEnable = -1
 PlayerLock = threading.Lock()
+ExternalSkipHandlingProperty = "EpisodeSkip.ExternalHandling"
+
+
+def can_handle_skip(Segment):
+    PlaybackId, _, ExternalSegments = xbmcgui.Window(10000).getProperty(ExternalSkipHandlingProperty).partition(":")
+    if PlaybackId != PlayingItem.get("EpisodeSkipPlaybackId", ""):
+        return False
+
+    return Segment not in ExternalSegments.split(",")
 
 # Player events (queued by monitor notifications)
 def PlayerCommands():
@@ -106,6 +116,7 @@ def PlayerCommands():
 
             elif Commands[0] == "avstart": # ('avstart', '{"item":{"id":33874,"type":"episode"},"player":{"playerid":1,"speed":1}}')
                 EventData = json.loads(Commands[1])
+                SkipPlaybackId = EventData.get("episodeSkipPlaybackId", "")
                 KodiId = 0
                 KodiType = ""
                 FullPath = playerops.GetPlayerFilepath()
@@ -139,6 +150,7 @@ def PlayerCommands():
                 # multiselection done
                 if MultiselectionDone and not EpisodeSelection:
                     MultiselectionDone = False
+                    PlayingItem["EpisodeSkipPlaybackId"] = SkipPlaybackId
                     continue
 
                 EmbyId = 0
@@ -257,6 +269,7 @@ def PlayerCommands():
                 # Load playback data
                 load_queuePlayingItem()
                 EmbyPlaying = True
+                QueuedPlayingItem["EpisodeSkipPlaybackId"] = SkipPlaybackId
                 PlayingItem = copy.Object(QueuedPlayingItem)
                 QueuedPlayingItem.clear()
 
@@ -617,11 +630,11 @@ def PositionTracker():
                 PlayerBusyDelay = 5
 
             if utils.enableSkipIntro:
-                if PlayingItem["IntroStartPositionTicks"] < PositionTicks < PlayingItem["IntroEndPositionTicks"]:
+                if (PlayingItem["IntroStartPositionTicks"] < PositionTicks < PlayingItem["IntroEndPositionTicks"]
+                        and can_handle_skip("intro")):
                     if not SkipIntroJumpDone:
-                        SkipIntroJumpDone = True
-
                         if utils.askSkipIntro:
+                            SkipIntroJumpDone = True
                             SkipIntroDialog.show()
                         else:
                             jump_Intro()
@@ -631,11 +644,11 @@ def PositionTracker():
                     close_SkipIntroDialog()
 
             if utils.enableSkipCredits:
-                if PlayingItem["CreditsPositionTicks"] and PositionTicks > PlayingItem["CreditsPositionTicks"]:
+                if (PlayingItem["CreditsPositionTicks"] and PositionTicks > PlayingItem["CreditsPositionTicks"]
+                        and can_handle_skip("credits")):
                     if not SkipCreditsJumpDone:
-                        SkipCreditsJumpDone = True
-
                         if utils.askSkipCredits:
+                            SkipCreditsJumpDone = True
                             SkipCreditsDialog.show()
                         else:
                             jump_Credits()
@@ -656,6 +669,9 @@ def PositionTracker():
 def jump_Intro():
     global SkipIntroJumpDone
     global TrackerPaused
+    if not utils.enableSkipIntro or not can_handle_skip("intro"):
+        return
+
     xbmc.log(f"EMBY.helper.player: Skip intro jump {PlayingItem['IntroEndPositionTicks']}", xbmc.LOGDEBUG)
 
     if PlayingItem["EmbyServer"]:
@@ -669,6 +685,9 @@ def jump_Intro():
 
 def jump_Credits():
     global SkipCreditsJumpDone
+    if not utils.enableSkipCredits or not can_handle_skip("credits"):
+        return
+
 
     if PlayingItem["EmbySessionData"].get('RunTimeTicks', 0):
         xbmc.log(f"EMBY.helper.player: Skip credits jump {PlayingItem['EmbySessionData']['RunTimeTicks']}", xbmc.LOGDEBUG)
