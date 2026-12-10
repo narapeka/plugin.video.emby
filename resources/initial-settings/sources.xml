@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sources>
+    <files>
+        <source>
+            <name>kodi.emby.tv</name>
+            <path pathversion="1">http://kodi.emby.tv</path>
+            <allowsharing>false</allowsharing>
+        </source>
+    </files>
+    <video>
+        <source>
+            <name>emby-for-kodi-next-gen-addon-video</name>
+            <path pathversion="1">http://127.0.0.1:57342/</path>
+            <allowsharing>false</allowsharing>
+        </source>
+    </video>
+    <music>
+        <source>
+            <name>emby-for-kodi-next-gen-addon-music</name>
+            <path pathversion="1">http://127.0.0.1:57342/</path>
+            <allowsharing>false</allowsharing>
+        </source>
+    </music>
+</sources>

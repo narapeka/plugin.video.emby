@@ -7,6 +7,9 @@ import xbmcvfs
 from . import utils
 
 
+InitialSettings = Path(__file__).parent.parent / "resources" / "initial-settings"
+
+
 # Create master lock compatible sources.
 # Also add the kodi.emby.tv source.
 def get_Section(FileData, Id):
@@ -51,8 +54,10 @@ def get_value(Id, Data):
 def sources():
     Filepath = 'special://profile/sources.xml'
     FileData = utils.readFileString(Filepath)
-    Changed = False
-    SectionMain = get_Section(FileData, "sources")
+    Changed = not FileData
+    SectionMain = get_Section(
+        FileData or utils.readFileString(str(InitialSettings / "sources.xml")), "sources"
+    )
     SectionData = get_Section(SectionMain, "files")
 
     if not SectionData:
@@ -185,11 +190,12 @@ def advanced_settings(CurlTimeout=None):
     if CurlTimeout is None:
         CurlTimeout = utils.curltimeouts
 
-    Changed = False
     Filepath = 'special://profile/advancedsettings.xml'
     FileData = utils.readFileString(Filepath)
-
-    SectionMain = get_Section(FileData, "advancedsettings")
+    Changed = not FileData
+    SectionMain = get_Section(
+        FileData or utils.readFileString(str(InitialSettings / "advancedsettings.xml")), "advancedsettings"
+    )
     SectionData = get_Section(SectionMain, "network")
 
     if not SectionData:

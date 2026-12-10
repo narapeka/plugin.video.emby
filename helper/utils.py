@@ -1254,7 +1254,7 @@ def get_EmbyId_ServerId_by_Fake_KodiId(KodiId):
     KodiId = int(KodiId)
     ServerIndex = KodiId // 100000000
 
-    if not ServerIndex: # not an EmbyId
+    if ServerIndex <= 0: # not an EmbyId
         return 0, ""
 
     Remain = KodiId % 100000000
