@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<advancedsettings>
+    <network>
+        <curlclienttimeout>5</curlclienttimeout>
+    </network>
+    <videolibrary>
+        <dateadded>0</dateadded>
+    </videolibrary>
+    <musiclibrary>
+        <dateadded>0</dateadded>
+    </musiclibrary>
+    <video>
+        <excludefromlisting>
+            <regexp>^http:\/\/127.0.0.1:57342(?!.*(dynamic|musicvideo|tvshows|video|movies))</regexp>
+        </excludefromlisting>
+        <excludefromscan>
+            <regexp>http://127.0.0.1:57342/</regexp>
+        </excludefromscan>
+        <excludetvshowsfromscan>
+            <regexp>http://127.0.0.1:57342/</regexp>
+        </excludetvshowsfromscan>
+    </video>
+    <audio>
+        <excludefromlisting>
+            <regexp>^http:\/\/127.0.0.1:57342(?!.*(dynamic|audio))</regexp>
+        </excludefromlisting>
+        <excludefromscan>
+            <regexp>http://127.0.0.1:57342/</regexp>
+        </excludefromscan>
+    </audio>
+</advancedsettings>

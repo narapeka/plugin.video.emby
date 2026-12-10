@@ -19,6 +19,7 @@ sendHeadAudio = 'HTTP/1.1 200 OK\r\nServer: Emby-Next-Gen\r\nConnection: close\r
 sendHeadVideo = 'HTTP/1.1 200 OK\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nContent-Type: video/unknown\r\nAccept-Ranges: none\r\n\r\n'.encode()
 Running = False
 Socket = None
+ServiceLock = threading.Lock()
 DelayedContent = {}
 DelayedContentLock = threading.Lock()
 EpisodeSelectionLock = threading.Lock()
@@ -130,37 +131,49 @@ def get_MediaHandler(Payload):
 def start():
     global Running
     global Socket
-    HomeWindow = xbmcgui.Window(10000)
-    HomeWindow.clearProperty(ApiVersionProperty)
-    Running = True
 
-    try: # intercept multiple start by different threads (just precaution)
-        LocalSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        LocalSocket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        LocalSocket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        LocalSocket.bind(('127.0.0.1', 57342))
-        LocalSocket.listen()
-        LocalSocket.settimeout(0.1)
+    with ServiceLock:
+        if Running:
+            return True
+
+        HomeWindow = xbmcgui.Window(10000)
+        HomeWindow.clearProperty(ApiVersionProperty)
+        LocalSocket = None
+
+        try:
+            LocalSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            LocalSocket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            LocalSocket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            LocalSocket.bind(('127.0.0.1', 57342))
+            LocalSocket.listen()
+            LocalSocket.settimeout(0.1)
+        except OSError as Error:
+            if LocalSocket is not None:
+                LocalSocket.close()
+
+            xbmc.log(f"EMBY.hooks.webservice: Socket start (error) {Error}", xbmc.LOGERROR)
+            return False
+
         Socket = LocalSocket
-    except Exception as Error:
-        xbmc.log(f"EMBY.hooks.webservice: Socket start (error) {Error}", xbmc.LOGERROR)
-        Running = False
-        return False
+        Running = True
 
-    # preload simultan workers
-    for WorkerNumber in range(MaxWorkers):
-        utils.start_thread(worker_Query, (WorkerNumber,))
+        for WorkerNumber in range(MaxWorkers):
+            utils.start_thread(worker_Query, (WorkerNumber,))
 
-    utils.start_thread(Listen, ())
-    utils.start_thread(AsyncCommands, ())
-    HomeWindow.setProperty(ApiVersionProperty, "1")
-    return True
+        utils.start_thread(Listen, ())
+        utils.start_thread(AsyncCommands, ())
+        HomeWindow.setProperty(ApiVersionProperty, "1")
+        return True
 
 def close():
     global Running
-    xbmcgui.Window(10000).clearProperty(ApiVersionProperty)
 
-    if Running:
+    with ServiceLock:
+        xbmcgui.Window(10000).clearProperty(ApiVersionProperty)
+
+        if not Running:
+            return
+
         Running = False
         with EpisodeSelectionLock:
             for Selection in EpisodeSelectionsByToken.values():
