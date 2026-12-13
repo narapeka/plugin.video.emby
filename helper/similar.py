@@ -28,8 +28,11 @@ def get_items(KodiType, KodiId, Limit, Cancelled):
     if not existing_items(KodiType, [KodiId]):
         raise QueryError(404, "not_synced")
 
-    Unavailable = False
-    for ServerId, Server in tuple(utils.EmbyServers.items()):
+    # The local API starts before the configured servers have registered.
+    # An empty registry cannot establish that a Kodi item is unsynced.
+    Servers = tuple(utils.EmbyServers.items())
+    Unavailable = not Servers
+    for ServerId, Server in Servers:
         if ServerId not in utils.DatabaseFiles or not Server.library.SettingsLoaded:
             Unavailable = True
             continue
@@ -49,7 +52,7 @@ def get_items(KodiType, KodiId, Limit, Cancelled):
     else:
         raise QueryError(503 if Unavailable else 404, "unavailable" if Unavailable else "not_synced")
 
-    if not Server.Online or not Server.ServerData.get("UserId"):
+    if not Server.Online or Server.ServerData.get("ServerRemoved") or not Server.ServerData.get("UserId"):
         raise QueryError(503, "unavailable")
 
     # Hold no database connections while waiting for the server.
@@ -57,7 +60,8 @@ def get_items(KodiType, KodiId, Limit, Cancelled):
     if Recommendations is None or Cancelled():
         raise QueryError(502, "upstream_error")
 
-    if utils.SystemShutdown or not Server.library.SettingsLoaded or ServerId not in utils.DatabaseFiles:
+    if (utils.SystemShutdown or utils.EmbyServers.get(ServerId) is not Server or not Server.Online
+            or Server.ServerData.get("ServerRemoved") or not Server.library.SettingsLoaded or ServerId not in utils.DatabaseFiles):
         raise QueryError(503, "unavailable")
 
     KodiItems = []

@@ -909,7 +909,12 @@ class API:
 
 
     def get_device(self):
-        _, _, Payload = self.http.request("GET", "Sessions", {'DeviceId': self.ServerData['DeviceId']}, {}, False, "", None, "")
+        Status, _, Payload = self.http.request("GET", "Sessions", {'DeviceId': self.ServerData['DeviceId']}, {}, False, "", None, "")
+        # A reachable public endpoint does not guarantee the session API is up yet.
+        if 500 <= Status < 600 or Status in (600, 602, 603, 605, 606, 607, 698, 699):
+            return None
+        if Status != 200 or not isinstance(Payload, list):
+            return []
         return Payload
 
 

@@ -8,8 +8,10 @@ import sqlite3
 import xbmc
 import xbmcgui
 import xbmcplugin
+import xbmcvfs
 from database import dbio
 from emby import metadata, httpcache
+from hooks import open_listener
 from helper import utils, context, playerops, pluginmenu, player, xmls, queue, versions, artwork, cache, similar
 sendOK = 'HTTP/1.1 200 OK\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'.encode()
 sendNotFound = 'HTTP/1.1 404 Not Found\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'.encode()
@@ -20,8 +22,8 @@ sendHeadVideo = 'HTTP/1.1 200 OK\r\nServer: Emby-Next-Gen\r\nConnection: close\r
 Running = False
 Socket = None
 ServiceLock = threading.Lock()
+ServerWaits = {}
 DelayedContent = {}
-DelayedContentLock = threading.Lock()
 EpisodeSelectionLock = threading.Lock()
 EpisodeSelections = {}
 EpisodeSelectionsByToken = {}
@@ -35,7 +37,26 @@ EmbyIdCurrentlyPlaying = 0
 MaxWorkers = utils.WebserviceWorkers
 WorkerQueue = queue.Queue()
 AsyncCommandQueue = queue.Queue()
-DelayedContentCondition = threading.Condition(threading.Lock())
+
+
+class DelayedResponse:
+    def __init__(self, Token):
+        self.Token = Token
+        self.Clients = {}
+        self.Response = None
+        self.Expires = None
+        self.Remaining = None
+
+    def redirect(self):
+        return f"HTTP/1.1 307 Temporary Redirect\r\nServer: Emby-Next-Gen\r\nLocation: http://127.0.0.1:57342/delayed_content/{self.Token}\r\nConnection: close\r\nContent-Length: 0\r\nAccept-Ranges: none\r\n\r\n".encode()
+
+    def send(self, client):
+        # A disconnected reader must not consume a retry.
+        client.sendall(self.Response)
+        with ServiceLock:
+            self.Remaining -= 1
+            if self.Remaining == 0:
+                DelayedContent.pop(self.Token, None)
 
 
 class EpisodeSelection:
@@ -128,7 +149,7 @@ def get_MediaHandler(Payload):
 
     return sendBlackMP4
 
-def start():
+def start(LocalSocket=None):
     global Running
     global Socket
 
@@ -138,23 +159,10 @@ def start():
 
         HomeWindow = xbmcgui.Window(10000)
         HomeWindow.clearProperty(ApiVersionProperty)
-        LocalSocket = None
-
-        try:
-            LocalSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            LocalSocket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            LocalSocket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            LocalSocket.bind(('127.0.0.1', 57342))
-            LocalSocket.listen()
-            LocalSocket.settimeout(0.1)
-        except OSError as Error:
-            if LocalSocket is not None:
-                LocalSocket.close()
-
-            xbmc.log(f"EMBY.hooks.webservice: Socket start (error) {Error}", xbmc.LOGERROR)
+        Socket = LocalSocket or open_listener()
+        if not Socket:
             return False
 
-        Socket = LocalSocket
         Running = True
 
         for WorkerNumber in range(MaxWorkers):
@@ -162,6 +170,8 @@ def start():
 
         utils.start_thread(Listen, ())
         utils.start_thread(AsyncCommands, ())
+        # EmbyPluginX advertises the local v1 API. Waiting for a server login
+        # here would send early episode plays down Kodi's legacy picker path.
         HomeWindow.setProperty(ApiVersionProperty, "1")
         return True
 
@@ -175,6 +185,14 @@ def close():
             return
 
         Running = False
+        for Wait in ServerWaits.values():
+            if Wait.Client:
+                Wait.Client.close()
+        ServerWaits.clear()
+        for Pending in DelayedContent.values():
+            for Client in Pending.Clients:
+                Client.close()
+        DelayedContent.clear()
         with EpisodeSelectionLock:
             for Selection in EpisodeSelectionsByToken.values():
                 Selection.Ready.set()
@@ -193,15 +211,24 @@ def close():
 
 def Listen():
     while not utils.SystemShutdown and Running:
+        httpcache.expire()
         if EpisodeSelectionsByToken:
             expire_episode_selections()
+        if DelayedContent:
+            expire_delayed_content()
+        if ServerWaits:
+            resume_server_requests()
 
         try:
-            ClinetSocket, _ = Socket.accept()
-        except:
+            ClientSocket, _ = Socket.accept()
+        except OSError:
             continue
 
-        WorkerQueue.put(ClinetSocket)
+        with ServiceLock:
+            if not Running:
+                ClientSocket.close()
+                return
+            WorkerQueue.put(ClientSocket)
 
 
 def read_request(client):
@@ -229,18 +256,27 @@ def read_request(client):
 
 
 def worker_Query(WorkerNumber):
-    while Running:
+    while True:
         client = WorkerQueue.get()
         if client == "QUIT":
             return
         try:
-            handle_query(client)
+            if isinstance(client, tuple):
+                client, Response = client
+                if Running:
+                    if isinstance(Response, DelayedResponse):
+                        Response.send(client)
+                    else:
+                        client.sendall(Response)
+            elif Running and handle_query(client):
+                client = None  # The listener now owns this pending connection.
         except OSError:
             pass  # The caller can cancel at any point during a response.
         except Exception as Error:
             xbmc.log(f"EMBY.hooks.webservice: Request failed: {type(Error).__name__}", xbmc.LOGERROR)
         finally:
-            client.close()
+            if client is not None:
+                client.close()
 
 
 def handle_query(client):
@@ -424,7 +460,7 @@ def handle_query(client):
         client.sendall(sendNotFound)
     else: # Process request
         if IncomingData[0] == "GET":
-            GetRequest(client, Payload, isDelayedContent, isPicture, isAudio, isVideo)
+            return GetRequest(client, Payload, isDelayedContent, isPicture, isAudio, isVideo)
         elif IncomingData[0] == "HEAD":
             if isPicture or isAudio:
                 MimeType, _ = utils.get_MimeType(Payload)
@@ -522,6 +558,9 @@ def episode_source_label(Path):
 def serve_episode_version(client, Method, Request):
     Path, _, Query = Request.partition('?')
     if Path.startswith(metadata.EpisodeMediaPrefix):
+        # Kodi may probe and reopen this fixed source before AVStart. Routing it
+        # through GetRequest could reopen the picker or queue a second session.
+        # AVStart calls start_selected_episode once playback actually begins.
         MetaData = metadata.load_selected_episode(Path)
         if not MetaData or MetaData['ServerId'] not in utils.EmbyServers:
             send_episode_response(client, sendNotFound)
@@ -610,18 +649,17 @@ def LoadISO(MetaData, client, PlaybackPath=None): # Disc image handed to Kodi
     if not ListItem:
         if client is None:
             return sendOK
-
         client.sendall(sendOK)
-    else:
-        set_QueuedPlayingItem(MetaData)
-        player.replace_playlist_listitem(ListItem, PlaybackPath or Path, PreserveStartOffset=PlaybackPath == Path)
-        Response = get_MediaHandler(MetaData['Payload'])
-        if client is None:
-            if MetaData['KodiId']:
-                player.ForceStopKodiId = int(MetaData['KodiId'])
-            return Response
+        return
 
-        set_DelayedContent(MetaData['ETag'], Response, 1, MetaData['KodiId'])
+    set_QueuedPlayingItem(MetaData)
+    player.replace_playlist_listitem(ListItem, PlaybackPath or Path, PreserveStartOffset=PlaybackPath == Path)
+    if MetaData['KodiId']:
+        player.ForceStopKodiId = int(MetaData['KodiId'])
+    # Only a delayed reader should receive the placeholder. The original
+    # request must not start a second playable stream after the handoff.
+    if client is None:
+        return get_MediaHandler(MetaData['Payload'])
 
 def build_Path(MetaData, Data):
     if "?" in Data:
@@ -658,52 +696,26 @@ def send_redirect(client, MetaData, Data, AddCache=True):
         send_episode_response(client, SendData)
         return
 
-    try:
-        client.sendall(SendData)
-    except:
-        set_DelayedContent(MetaData['ETag'], SendData, 0, 0)
+    client.sendall(SendData)
+
 
 def GetRequest(client, Payload, isDelayedContent, isPicture, isAudio, isVideo):
-    # Delayed contents are used for user inputs (selection box for e.g. multicontent versions)
-    # workaround for low Kodi network timeout settings, for long running processes. "delayed_content" folder is actually a redirect to keep timeout below threshold
-
-    # Reuse the playback response when Kodi repeats a request.
-    HTTPCache = httpcache.get(Payload) if not metadata.MediaSourceContextMenu else None
-
-    if HTTPCache:
-        send_redirect(client, HTTPCache[0], HTTPCache[1], False)
-        return
-
     global EmbyIdCurrentlyPlaying
 
-    # Delayed content used for e.g. multiselection episodes
     if isDelayedContent:
-        Etag = Payload[1:]
-
-        if Etag.startswith('episode-'):
-            send_episode_selection(client, Etag)
+        Token = Payload[1:]
+        if Token.startswith('server-'):
+            return defer_server_request(client, Token)
+        if Token.startswith('episode-'):
+            send_episode_selection(client, Token)
             return
+        return send_delayed_content(client, Token)
 
-        if send_delayed_content(client, Etag):
-            return
-
-        with utils.SafeLock(DelayedContentCondition):
-            Wait = int((utils.curltimeouts - 0.5) * 10)
-
-            while Wait > 0:
-                if DelayedContentCondition.wait(timeout=0.1):
-                    break
-
-                Wait -= 1
-
-            if utils.SystemShutdown:
-                client.sendall(sendNotFound)
-                return
-
-            if send_delayed_content(client, Etag):
-                return
-
-            client.sendall(f"HTTP/1.1 307 Temporary Redirect\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nLocation: http://127.0.0.1:57342/delayed_content/{Etag}\r\nAccept-Ranges: none\r\nContent-Length: 0\r\n\r\n".encode())
+    # Only playback requests have a cached redirect.
+    if not isPicture and not metadata.MediaSourceContextMenu:
+        Cached = httpcache.get(Payload)
+        if Cached and Cached[0]['ServerId'] in utils.EmbyServers:
+            send_redirect(client, Cached[0], Cached[1], False)
             return
 
     # Load parameters from url request
@@ -713,6 +725,11 @@ def GetRequest(client, Payload, isDelayedContent, isPicture, isAudio, isVideo):
         client.sendall(sendNotFound)
         return
 
+    if isPicture and MetaData['ImageTag'] == "noimage":
+        BinaryData = utils.noimagejpg
+        client.sendall(f"HTTP/1.1 200 OK\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nContent-Length: {len(BinaryData)}\r\nContent-Type: image/jpeg\r\nAccept-Ranges: none\r\n\r\n".encode() + BinaryData)
+        return
+
     if isVideo and Payload.endswith(f"/{metadata.SelectedIsoFilename}") and len(MetaData['MediaSources']) == 1:
         if MetaData['MediaSources'][0][0].get('HttpIsoRecord'):
             # LoadISO already queued the session. Disc reads must only resolve its fixed source.
@@ -720,7 +737,26 @@ def GetRequest(client, Payload, isDelayedContent, isPicture, isAudio, isVideo):
             return
 
     MultiVersionEpisode = MetaData['KodiType'] == 'episode' and len(MetaData['MediaSources']) > 1
+    # Legacy clients may GET the same URL for a probe, the actual open and
+    # retries. Reuse even a cancelled choice before changing any player state.
     if MultiVersionEpisode and reuse_episode_selection(MetaData, client):
+        return
+
+    ServerId = MetaData['ServerId']
+    if ServerId in utils.EmbyServersBan:
+        client.sendall(sendNotFound)
+        return
+
+    Server = ready_server(ServerId, isPicture)
+    if not Server:
+        # A server wait is independent of the selected media. In particular,
+        # a .jpg suffix would cause the delayed URL to be filtered as artwork.
+        return defer_server_request(client, "server-" + uuid.uuid4().hex, MetaData)
+
+    if isPicture:
+        Params = artwork.image_params(MetaData['ImageProfile'], MetaData['ImageTag'])
+        Params['api_key'] = Server.ServerData['AccessToken']
+        client.sendall(f"HTTP/1.1 307 Temporary Redirect\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nLocation: {Server.ServerData['ServerUrl']}/emby/Items/{MetaData['EmbyId']}/Images/{MetaData['ImageType']}/{MetaData['ImageIndex']}?{urlencode(Params)}\r\nAccept-Ranges: none\r\nContent-Length: 0\r\n\r\n".encode())
         return
 
     MetaData['ETag'] = f'{str(uuid.uuid4()).replace("-", "")}{Payload[-5:]}'
@@ -738,22 +774,6 @@ def GetRequest(client, Payload, isDelayedContent, isPicture, isAudio, isVideo):
     elif isAudio:
         player.set_PlayerId({"player": {"playerid": 0}})
 
-    # Waiting for Emby connection:
-    if not wait_for_Embyserver(client, MetaData['ServerId'], MetaData):
-        return
-
-    if MetaData['KodiType'] == 'picture':
-
-        if MetaData['ImageTag'] != "noimage":
-            Params = artwork.image_params(MetaData['ImageProfile'], MetaData['ImageTag'])
-            Params['api_key'] = utils.EmbyServers[MetaData['ServerId']].ServerData['AccessToken']
-            client.sendall(f"HTTP/1.1 307 Temporary Redirect\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nLocation: {utils.EmbyServers[MetaData['ServerId']].ServerData['ServerUrl']}/emby/Items/{MetaData['EmbyId']}/Images/{MetaData['ImageType']}/{MetaData['ImageIndex']}?{urlencode(Params)}\r\nAccept-Ranges: none\r\nContent-Length: 0\r\n\r\n".encode())
-            return
-
-        BinaryData = utils.noimagejpg
-        client.sendall(f"HTTP/1.1 200 OK\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nContent-Length: {len(BinaryData)}\r\nContent-Type: image/jpeg\r\nAccept-Ranges: none\r\n\r\n".encode() + BinaryData)
-        return
-
     if MetaData['KodiType'] == 'audio':
         set_QueuedPlayingItem(MetaData)
         send_redirect(client, MetaData, f"audio/{MetaData['EmbyId']}/stream?static=true")
@@ -769,10 +789,7 @@ def GetRequest(client, Payload, isDelayedContent, isPicture, isAudio, isVideo):
         SourcePath = MetaData['MediaSources'][0][0]['Path']
         DirectIso = not Payload.lower().endswith('.iso') and versions.http_iso_directory(SourcePath)
         if MetaData['MediaType'] == 'i' or DirectIso:
-            if add_DelayedContent(MetaData, client):
-                return
-
-            LoadISO(MetaData, client, SourcePath if DirectIso else None)
+            delayed_playback(MetaData, client, VersionContext, SingleISO=True, PlaybackPath=SourcePath if DirectIso else None)
             return
 
         LoadData(MetaData, client)
@@ -798,21 +815,56 @@ def GetRequest(client, Payload, isDelayedContent, isPicture, isAudio, isVideo):
             select_episode_version(MetaData, client, VersionContext)
             return
 
-        if add_DelayedContent(MetaData, client):
-            return
-
-        SelectionIndex = choose_media_source(MetaData)
-
-        if SelectionIndex == -1: # Cancel
-            versions.clear_choice()
-            set_DelayedContent(MetaData['ETag'], get_MediaHandler(MetaData['Payload']), 1, MetaData['KodiId'])
-            playerops.Stop()
-            return
+        delayed_playback(MetaData, client, VersionContext)
+        return
 
     if MultiVersionEpisode:
         player.PlaylistRemoveItem = -1
 
     play_selected_version(MetaData, client, SelectionIndex, VersionContext)
+
+def delayed_playback(MetaData, client, VersionContext, SingleISO=False, PlaybackPath=None):
+    Pending = DelayedResponse(MetaData['ETag'])
+    with ServiceLock:
+        if not Running:
+            return
+        DelayedContent[Pending.Token] = Pending
+
+    Response = sendNotFound
+    Cancelled = False
+    try:
+        client.sendall(Pending.redirect())
+        client.close()
+        utils.close_busyDialog()
+
+        if SingleISO:
+            Response = LoadISO(MetaData, None, PlaybackPath)
+        else:
+            Index = choose_media_source(MetaData)
+            if utils.SystemShutdown or not Running:
+                return
+            if Index == -1:
+                versions.clear_choice()
+                if MetaData['KodiId']:
+                    player.ForceStopKodiId = int(MetaData['KodiId'])
+                Response = get_MediaHandler(MetaData['Payload'])
+                Cancelled = True
+            else:
+                Response = play_selected_version(MetaData, None, Index, VersionContext)
+    finally:
+        # Disc and cancellation placeholders allow a second successful read.
+        Placeholder = Response is get_MediaHandler(MetaData['Payload'])
+        with ServiceLock:
+            Pending.Response = Response
+            Pending.Remaining = 2 if Placeholder else 1
+            Pending.Expires = monotonic() + max(5, utils.curltimeouts)
+            if Pending.Clients:
+                WorkerQueue.put([(Client, Pending) for Client in Pending.Clients])
+                Pending.Clients.clear()
+
+    if Cancelled:
+        playerops.Stop()
+
 
 def choose_media_source(MetaData):
     Choices = [f"{Source[0]['Name']} - {utils.SizeToText(Source[0].get('Size'))} - {Source[0]['Path']}" for Source in MetaData['MediaSources']]
@@ -910,6 +962,8 @@ def cancel_episode_selection(Selection):
 
     OwnerPaths = (f"http://127.0.0.1:57342{Selection.Payload}",
                   f"http://127.0.0.1:57342/delayed_content/{Selection.Token}")
+    # A probe can open the dialog before a player exists. A playable response
+    # would let Kodi continue opening the URL, and Stop could hit another item.
     if playerops.GetPlayerFilepath().split('|', 1)[0] not in OwnerPaths:
         return sendNotFound
 
@@ -996,6 +1050,11 @@ def SubTitlesAdd(MetaData):
             SubtitleEnable = bool(FileSettings[9])
             SubtitleIndexSelect = FileSettings[7]
 
+    # Narapeka matches all of an episode's external tracks together. Other Kodi
+    # clients and non-episode playback retain the original JSON-RPC path.
+    Batch = MetaData['KodiType'] == 'episode' and hasattr(playerops.XbmcPlayer, 'addExternalSubtitles')
+    Paths = []
+    SavedIndex = SubtitleIndexSelect
     for Subtitle in MediaSource[3]:
         if Subtitle['external']:
             SubtitleLanguage = (Subtitle['language'] or "").strip()
@@ -1027,16 +1086,20 @@ def SubTitlesAdd(MetaData):
                 utils.writeFile(Path, BinaryData)
                 del BinaryData
 
-                if KodiSubtitleState is None:
-                    if not playerops.wait_AVStarted():
-                        return
+                if Batch:
+                    SubtitleIndexAdded = len(Paths)
+                    Paths.append(xbmcvfs.translatePath(Path))
+                else:
+                    if KodiSubtitleState is None:
+                        if not playerops.wait_AVStarted():
+                            return
 
-                    # Adding an external subtitle changes Kodi's selection and visibility.
-                    KodiSubtitleState = utils.SendJson("Player.GetProperties", '{"playerid":1,"properties":["currentsubtitle","subtitleenabled"]}', False).get("result")
-                    if not KodiSubtitleState:
-                        return
+                        # Adding an external subtitle changes Kodi's selection and visibility.
+                        KodiSubtitleState = utils.SendJson("Player.GetProperties", '{"playerid":1,"properties":["currentsubtitle","subtitleenabled"]}', False).get("result")
+                        if not KodiSubtitleState:
+                            return
 
-                SubtitleIndexAdded = playerops.AddSubtitle(Path)
+                    SubtitleIndexAdded = playerops.AddSubtitle(Path)
 
                 if SubtitleIndexSelect == -1:
                     SubtitleLanguageCode = xbmc.convertLanguage(SubtitleLanguage, xbmc.ISO_639_2)
@@ -1054,6 +1117,16 @@ def SubTitlesAdd(MetaData):
 
     if SubtitleIndexSelect == -1:
         SubtitleIndexSelect = SubtitleIndexFallback
+
+    if Batch:
+        if Paths and playerops.wait_AVStarted():
+            Active = player.PlayingItem
+            Session = Active['EmbySessionData']
+            if (Session.get('PlaySessionId') == MetaData['PlaySessionId'] and
+                    Session.get('MediaSourceId') == MediaSource[0]['Id']):
+                Preferred = SubtitleIndexSelect if SavedIndex == -1 else -1
+                playerops.XbmcPlayer.addExternalSubtitles(Active['PlaybackPath'], Paths, Preferred, SavedIndex, SubtitleEnable)
+        return
 
     if SubtitleIndexSelect != -1:
         playerops.SelectSubtitle(SubtitleIndexSelect)
@@ -1073,33 +1146,37 @@ def LoadData(MetaData, client):
     AsyncCommandQueue.put((("SUBTITLE", MetaData),))
     return Response
 
-def send_delayed_content(client, ETag):
-
-    while not DelayedContentLock.acquire(timeout=0.1):
-        pass
-
-    if ETag in DelayedContent:
-        DC = DelayedContent[ETag][0]
-        DelayedContentLock.release()
-
-        if DC:
-            client.sendall(DC)
-
-            with utils.SafeLock(DelayedContentLock):
-                if ETag in DelayedContent:
-                    DelayedContent[ETag][1] -= 1
-
-                    if DelayedContent[ETag][1] < 0:
-                        del DelayedContent[ETag]
-
+def send_delayed_content(client, Token):
+    with ServiceLock:
+        Pending = DelayedContent.get(Token)
+        if Pending and Pending.Response is None:
+            Pending.Clients[client] = monotonic() + min(4.5, utils.curltimeouts - 0.5)
             return True
 
-        return False
+    if Pending and monotonic() < Pending.Expires:
+        Pending.send(client)
+    else:
+        client.sendall(sendNotFound)
 
-    DelayedContentLock.release()
-    xbmc.log(f"EMBY.hooks.webservice: Delayed content not found {ETag}", xbmc.LOGERROR)
-    client.sendall(sendNotFound)
-    return True
+
+def expire_delayed_content():
+    Now = monotonic()
+    Replies = []
+    with ServiceLock:
+        for Token, Pending in list(DelayedContent.items()):
+            if Pending.Expires is not None:
+                if Now >= Pending.Expires:
+                    del DelayedContent[Token]
+                continue
+
+            for Client, RedirectAt in list(Pending.Clients.items()):
+                if Now >= RedirectAt:
+                    Replies.append((Client, Pending.redirect()))
+                    del Pending.Clients[Client]
+
+        if Replies:
+            WorkerQueue.put(Replies)
+
 
 def set_QueuedPlayingItem(MetaData):
     player.PlayerBusyDelay = 5
@@ -1143,93 +1220,68 @@ def set_QueuedPlayingItem(MetaData):
         MetaData['PlaySessionId'] = uuid.uuid4().hex
     player.QueuedPlayingItem["EmbySessionData"]['PlaySessionId'] = MetaData['PlaySessionId']
 
-def add_DelayedContent(MetaData, client):
-    if not MetaData['DelayedContentSet']:
-        MetaData['DelayedContentSet'] = True
+def ready_server(ServerId, Picture):
+    Server = utils.EmbyServers.get(ServerId)
+    if not Server or Server.ServerData['ServerRemoved']:
+        return None
+    # A successful handshake supplies an authenticated image endpoint.
+    # Playback still needs the library mappings.
+    Ready = Server.EmbySession if Picture else Server.library.SettingsLoaded
+    return Server if Ready else None
 
-        with utils.SafeLock(DelayedContentLock):
-            if MetaData['ETag'] in DelayedContent:
-                DelayedContent[MetaData['ETag']][1] += 1
-                Added = True
-            else:
-                DelayedContent[MetaData['ETag']] = [None, 0]
-                Added = False
 
-        client.sendall(f"HTTP/1.1 307 Temporary Redirect\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nLocation: http://127.0.0.1:57342/delayed_content/{MetaData['ETag']}\r\nContent-Length: 0\r\nAccept-Ranges: none\r\n\r\n".encode())
-        client.close()
-        utils.close_busyDialog()
-        return Added
+class ServerWait:
+    def __init__(self, MetaData):
+        self.ServerId = MetaData['ServerId']
+        self.Picture = MetaData['KodiType'] == 'picture'
+        self.Payload = MetaData['Payload']
+        self.Expires = monotonic() + 50
+        self.Client = None
 
-    return False
 
-def set_DelayedContent(ETag, Data, Index, KodiId):
-    with utils.SafeLock(DelayedContentLock):
-        if Index:
-            DelayedContent[ETag] = [Data, Index]
-        else:
-            DelayedContent[ETag][0] = Data
-
-    if KodiId:
-        player.ForceStopKodiId = int(KodiId)
-
-    with utils.SafeLock(DelayedContentCondition):
-        DelayedContentCondition.notify_all()
-
-def wait_for_Embyserver(client, ServerId, MetaData):
-    if ServerId in utils.EmbyServersBan:
-        client.sendall(sendNotFound)
-        return False
-
-    with utils.SafeLock(utils.EmbyServerOnlineCondition):
-        CounterRetry = 0
-
-        while ServerId not in utils.EmbyServers or not utils.EmbyServers[ServerId].library.SettingsLoaded:
-            if not CounterRetry:
-
-                if not CounterRetry and MetaData:
-                    add_DelayedContent(MetaData, client)
-
-            CounterOnlineCondintion = 0
-
-            while CounterOnlineCondintion < 40: # 4 Seconds timeout
-                if utils.EmbyServerOnlineCondition.wait(timeout=0.1):
-                    break
-
-                CounterOnlineCondintion += 1
-
-            CounterRetry += 1
-
-            if utils.SystemShutdown:
-
-                if CounterRetry > 0 and MetaData:
-                    set_DelayedContent(MetaData['ETag'], sendNotFound, 0, 0)
-                else:
-                    client.sendall(sendNotFound)
-
-                return False
-
-            utils.sleep(1)
-
-            if ServerId not in utils.EmbyServers:
-                if CounterRetry >= 10: # 50 Seconds timeout when ServerId not found
-                    utils.EmbyServersBan.add(ServerId)
-
-                    if MetaData:
-                        set_DelayedContent(MetaData['ETag'], sendNotFound, 0, 0)
-                    else:
-                        client.sendall(sendNotFound)
-
-                    return False
-
-        if CounterRetry:
-
+def defer_server_request(client, Token, MetaData=None):
+    # A 307 follow-up shares the original deadline. Keep the socket, not a worker,
+    # while the server connects. No media selection or playback is started here.
+    with ServiceLock:
+        if Running:
             if MetaData:
-                set_DelayedContent(MetaData['ETag'], f"HTTP/1.1 307 Temporary Redirect\r\nServer: Emby-Next-Gen\r\nLocation: http://127.0.0.1:57342{MetaData['Payload']}\r\nConnection: close\r\nContent-Length: 0\r\nAccept-Ranges: none\r\n\r\n".encode(), 0, 0)
-                return False
+                ServerWaits[Token] = ServerWait(MetaData)
+            Wait = ServerWaits.get(Token)
+            if Wait and Wait.Client is None:
+                Wait.Client = client
+                Wait.RedirectAt = monotonic() + min(4.5, utils.curltimeouts - 0.5)
+                return True
+    client.sendall(sendNotFound)
 
-            return True
 
-        return True
+def resume_server_requests():
+    # Listen already wakes at least every 100 ms. Leave all socket writes to the
+    # workers, including redirects needed to keep long waits alive in Kodi.
+    Now = monotonic()
+    Replies = []
+    with ServiceLock:
+        for Token, Wait in list(ServerWaits.items()):
+            if Now >= Wait.Expires or Wait.ServerId in utils.EmbyServersBan:
+                del ServerWaits[Token]
+                if Wait.Client:
+                    Replies.append((Wait.Client, sendNotFound))
+                continue
+            if not Wait.Client:
+                continue
+            if ready_server(Wait.ServerId, Wait.Picture):
+                Path = Wait.Payload
+                del ServerWaits[Token]
+            elif Now >= Wait.RedirectAt:
+                Path = f"/delayed_content/{Token}"
+            else:
+                continue
+
+            Response = f"HTTP/1.1 307 Temporary Redirect\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nLocation: http://127.0.0.1:57342{Path}\r\nContent-Length: 0\r\nAccept-Ranges: none\r\n\r\n".encode()
+            Replies.append((Wait.Client, Response))
+            Wait.Client = None
+
+        if Replies:
+            WorkerQueue.put(Replies)
 
 
 def AsyncCommands():

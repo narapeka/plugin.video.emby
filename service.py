@@ -16,14 +16,21 @@ def sleep():
     return False
 
 if not Param:
-    from hooks import webservice
+    # Let the OS queue early artwork requests while the service imports its
+    # database and playback modules. Publish the API flag only after startup.
+    from hooks import open_listener
 
-    try:
-        if webservice.start():
-            import hooks.monitor
-            hooks.monitor.StartUp()
-    finally:
-        webservice.close()
+    LocalSocket = open_listener()
+    if LocalSocket:
+        with LocalSocket:
+            from hooks import webservice
+
+            try:
+                webservice.start(LocalSocket)
+                import hooks.monitor
+                hooks.monitor.StartUp()
+            finally:
+                webservice.close()
 else:
     import socket
 

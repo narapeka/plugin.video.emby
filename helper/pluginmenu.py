@@ -38,6 +38,8 @@ def listing(Handle, ServerId="", Media=""):
 # Add or remove users from the default server session
 def AddUser(EmbyServer):
     session = EmbyServer.API.get_device()
+    if not session:
+        return
     AllUsers = EmbyServer.API.get_users()
 
     if not AllUsers:

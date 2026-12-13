@@ -42,6 +42,8 @@ ExternalSkipHandlingProperty = "EpisodeSkip.ExternalHandling"
 
 
 def can_handle_skip(Segment):
+    # Stock Kodi and CoreELEC supply neither ID. Two empty IDs let Gen handle
+    # both segments. A mismatch can be a late callback from another episode.
     PlaybackId, _, ExternalSegments = xbmcgui.Window(10000).getProperty(ExternalSkipHandlingProperty).partition(":")
     if PlaybackId != PlayingItem.get("EpisodeSkipPlaybackId", ""):
         return False
@@ -271,6 +273,7 @@ def PlayerCommands():
                 EmbyPlaying = True
                 QueuedPlayingItem["EpisodeSkipPlaybackId"] = SkipPlaybackId
                 PlayingItem = copy.Object(QueuedPlayingItem)
+                PlayingItem["PlaybackPath"] = FullPath
                 QueuedPlayingItem.clear()
 
                 # Init Playback

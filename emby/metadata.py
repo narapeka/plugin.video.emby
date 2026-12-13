@@ -244,5 +244,5 @@ def _load_MetaData(Payload, isPicture, isAudio):
     if not ServerId or not EmbyId:
         raise ValueError("Missing server or item identity")
 
-    MetaData.update({'MediaSources': versions.sort_sources(MediaSources), 'Payload': Payload, 'KodiType': MediaIdMapping[Data[0]], 'ServerId': ServerId, 'EmbyId': EmbyId, 'MediaType': Data[0], "DelayedContentSet": False, "SelectionIndexMediaSource": 0})
+    MetaData.update({'MediaSources': versions.sort_sources(MediaSources), 'Payload': Payload, 'KodiType': MediaIdMapping[Data[0]], 'ServerId': ServerId, 'EmbyId': EmbyId, 'MediaType': Data[0], "SelectionIndexMediaSource": 0})
     return MetaData

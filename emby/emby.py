@@ -42,7 +42,7 @@ class EmbyServer:
         self.Online = False
 
     def ServerReconnect(self, ShowMsg=False):
-        if not self.Firstrun and not self.ServerReconnectLock.locked():
+        if not self.Firstrun and not self.ServerData['ServerRemoved'] and not self.ServerReconnectLock.locked():
             utils.start_thread(self.worker_ServerReconnect, (ShowMsg,))
 
     def worker_ServerReconnect(self, ShowMsg):
@@ -56,10 +56,10 @@ class EmbyServer:
             utils.update_SyncPause(ReconnectingId, True)
             utils.update_SyncPause(f"{self.ServerData['ServerId']}_server_busy", False)
 
-            while True:
+            while not self.ServerData.get('ServerRemoved', False):
                 self.stop()
 
-                if utils.sleep(1) or not self.ServerData['ServerUrl']:
+                if utils.sleep(1) or self.ServerData.get('ServerRemoved', False) or not self.ServerData['ServerUrl']:
                     break
 
                 Connected = self.ServerHandshake()
@@ -277,28 +277,29 @@ class EmbyServer:
         utils.start_thread(self.EstablishExistingConnection, ())
 
     def EstablishExistingConnection(self):
-
-        while True:
-            isValid, Resync, SaveConfig = self.TestConnections()
-
-            if isValid:
-                if Resync:
-                    pluginmenu.factoryreset(utils.Translate(33905))
-                    return
-
-                if self.ServerHandshake():
-                    if self.start() is False:
+        # Address probing can itself report a network failure. Keep one owner
+        # of the handshake and database startup for this server.
+        with self.ServerReconnectLock:
+            SaveConfig = False
+            while not self.ServerData.get('ServerRemoved', False):
+                isValid, Resync, Changed = self.TestConnections()
+                if isValid:
+                    if Resync:
+                        pluginmenu.factoryreset(utils.Translate(33905))
                         return
-
-                    if SaveConfig:
-                        self.save_credentials()
-
-                break
-
-            if self.ServerData.get('ServerRemoved', False):
-                return
-
-            if utils.sleep(1):
+                    SaveConfig |= Changed
+                    Connected = self.ServerHandshake()
+                    if Connected is False:
+                        return
+                    if Connected:
+                        if self.start() is False:
+                            return
+                        if SaveConfig and not self.ServerData.get('ServerRemoved', False):
+                            self.save_credentials()
+                        break
+                if utils.sleep(1):
+                    return
+            else:
                 return
 
         UserImageUrl = self.ServerData.get('UserImageUrl', "")
@@ -317,11 +318,16 @@ class EmbyServer:
     def ServerDisconnect(self, AccessRestricted=False):
 
         with utils.SafeLock(Disconnect):
-            if self.ServerData['ServerId'] in utils.EmbyServers:
+            Server = utils.EmbyServers.get(self.ServerData['ServerId'])
+            # A queued authentication failure belongs to the old session.
+            if AccessRestricted and Server is not self:
+                return
+            if Server:
+                Server.ServerData['ServerRemoved'] = True
                 if not AccessRestricted:
-                    utils.EmbyServers[self.ServerData['ServerId']].API.session_logout()
+                    Server.API.session_logout()
 
-                utils.EmbyServers[self.ServerData['ServerId']].stop()
+                Server.stop()
                 utils.EmbyServersBan.add(self.ServerData['ServerId'])
                 del utils.EmbyServers[self.ServerData['ServerId']]
 
@@ -334,14 +340,17 @@ class EmbyServer:
 
     def ServerHandshake(self):
         self.EmbySession.clear()
-        self.EmbySession.extend(self.API.get_device())
-
-        if not self.EmbySession:
+        Sessions = self.API.get_device()
+        if Sessions is None:
+            self.http.stop()
+            return None
+        if not Sessions or self.ServerData['ServerRemoved']:
             xbmc.log(f"EMBY.emby.emby: No authenticated Emby session for {self.ServerData['ServerId']}", xbmc.LOGERROR)
 
             self.http.stop()
             return False
 
+        self.EmbySession.extend(Sessions)
         if not self.ServerData['UserName']:
             self.ServerData['UserName'] = self.EmbySession[0]['UserName']
 
