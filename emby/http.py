@@ -487,20 +487,14 @@ class HTTP:
 
         # Set Ids
         if not ConnectionId:
-            if self.RequestBusy["MAIN"].locked():
-                if self.RequestBusy["MAINFALLBACK"].locked():
-                    ConnectionId = str(uuid.uuid4())
-                    CloseConnection = True
-                else:
-                    ConnectionId = "MAINFALLBACK"
-
-                    while not self.RequestBusy["MAINFALLBACK"].acquire(timeout=0.1):
-                        pass
-            else:
+            # Reserve the connection in the same operation that checks availability.
+            if self.RequestBusy["MAIN"].acquire(blocking=False):
                 ConnectionId = "MAIN"
-
-                while not self.RequestBusy["MAIN"].acquire(timeout=0.1):
-                    pass
+            elif self.RequestBusy["MAINFALLBACK"].acquire(blocking=False):
+                ConnectionId = "MAINFALLBACK"
+            else:
+                ConnectionId = str(uuid.uuid4())
+                CloseConnection = True
         elif Handler == "System/Ping":
             # A keepalive must never wait behind a request paused for playback or sleep.
             if not self.RequestBusy[ConnectionId].acquire(blocking=False):

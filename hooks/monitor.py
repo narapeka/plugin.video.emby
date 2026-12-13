@@ -5,7 +5,7 @@ import xbmc
 import xbmcgui
 from helper import pluginmenu, utils, xmls, player, queue, cache, artworkcache
 from database import dbio
-from emby import emby, httpcache
+from emby import emby
 from . import webservice, favorites
 
 FullShutdown = False
@@ -374,14 +374,6 @@ def _has_default_library_nodes(SourceFolder, DestFolder):
     return set(SrcDirs).issubset(DstDirs) and set(SrcFiles).issubset(DstFiles)
 
 def setup():
-    # Wait for homescreen (Kodi fully loaded)
-    Counter = 0
-
-    while not xbmc.getCondVisibility('Window.IsActive(10000)') and Counter < 1200: # timeout after 120 Seconds
-        if utils.sleep(0.1):
-            return "stop"
-        Counter += 1
-
     # copy default nodes (skip full tree scan on warm startups once default top-level entries match Kodi's system tree)
     if (utils.MinimumSetup != utils.MinimumVersion
             or not _has_default_library_nodes("special://xbmc/system/library/video/", "special://profile/library/video/")
@@ -433,6 +425,15 @@ def StartUp():
     xbmc.log("EMBY.hooks.monitor: Starting Emby Next Gen", xbmc.LOGINFO)
     utils.start_thread(SystemEvents, ())
     utils.start_thread(SystemScans, ())
+    # Only interactive setup needs Home. A returning user may already be browsing
+    # the library by the time Python finishes importing the service.
+    if utils.MinimumSetup != utils.MinimumVersion or not utils.WizardCompleted:
+        for _ in range(1200):
+            if xbmc.getCondVisibility('Window.IsActive(10000)'):
+                break
+            if utils.sleep(0.1):
+                ShutDown()
+                return
     Ret = setup()
 
     if Ret == "stop":
@@ -447,7 +448,6 @@ def StartUp():
         utils.start_thread(VideoLibrary_OnUpdate, ())
         utils.start_thread(favorites.monitor_Favorites, ())
         utils.start_thread(favorites.emby_change_Favorite, ())
-        utils.start_thread(httpcache.clear, ())
         utils.start_thread(settingschanged, ())
         utils.start_thread(artworkcache.delete_artworkcache_watchdog, ())
         XbmcMonitor = monitor()  # Init Monitor

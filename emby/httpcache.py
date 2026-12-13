@@ -1,49 +1,43 @@
 import threading
+from time import monotonic
 from helper import utils
 
 CacheLock = threading.Lock()
-CacheByPlaySessionId = {}
 CacheByHTTPRequest = {}
-Counter = 4
+RetryWindow = 1.0
+
 
 def get(HTTPRequest):
-    global Counter
-
     with utils.SafeLock(CacheLock):
-        if HTTPRequest in CacheByHTTPRequest:
-            Counter = 4 # Reset Timer on http requests
-            return CacheByHTTPRequest[HTTPRequest]
+        Entry = CacheByHTTPRequest.get(HTTPRequest)
+        if Entry:
+            Now = monotonic()
+            Expires, MetaData, Response = Entry
+            if Now < Expires:
+                CacheByHTTPRequest[HTTPRequest] = (Now + RetryWindow, MetaData, Response)
+                return MetaData, Response
+            del CacheByHTTPRequest[HTTPRequest]
 
     return ""
 
-def add(MetaData, Response):
-    global Counter
 
+def add(MetaData, Response):
     with utils.SafeLock(CacheLock):
-        Counter = 4 # Reset Timer on http requests
-        CacheByPlaySessionId[MetaData['PlaySessionId']] = MetaData['Payload']
-        CacheByHTTPRequest[MetaData['Payload']] = (MetaData, Response)
+        CacheByHTTPRequest[MetaData['Payload']] = (monotonic() + RetryWindow, MetaData, Response)
+
 
 def delete(PlaySessionId):
+    # A newer play may have replaced the entry for this same URL.
     with utils.SafeLock(CacheLock):
-        if PlaySessionId in CacheByPlaySessionId:
-            del CacheByHTTPRequest[CacheByPlaySessionId[PlaySessionId]]
-            del CacheByPlaySessionId[PlaySessionId]
+        for Path, (_, MetaData, _) in list(CacheByHTTPRequest.items()):
+            if MetaData['PlaySessionId'] == PlaySessionId:
+                del CacheByHTTPRequest[Path]
 
-# Reset cache after 1 second
-def clear():
-    global Counter
 
-    while True:
-        if utils.sleep(0.2):
-
-            return
-
+def expire():
+    if CacheByHTTPRequest:
+        Now = monotonic()
         with utils.SafeLock(CacheLock):
-            if Counter:
-                Counter -= 1
-                continue
-
-            Counter = 4
-            CacheByPlaySessionId.clear()
-            CacheByHTTPRequest.clear()
+            for Path, (Expires, _, _) in list(CacheByHTTPRequest.items()):
+                if Now >= Expires:
+                    del CacheByHTTPRequest[Path]

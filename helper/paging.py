@@ -21,7 +21,8 @@ PAGE_SIZE_OVERRIDES = {
 }
 MAX_URI_LENGTH = 1500
 
-# Startup change discovery only; detail queries and database workers stay serial.
+# Change discovery and box-set member prefetch use separate pools of this size.
+# Both feed results in source order so database writes stay serial.
 CHANGE_QUERY_WORKERS = 4
 CHANGE_PAGE_SIZE = 2000
 VIDEO_CHANGE_PAGE_SIZE = CHANGE_PAGE_SIZE
