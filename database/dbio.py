@@ -82,7 +82,7 @@ def DBCloseRO(DBID, TaskId):
     else:
         xbmc.log(f"EMBY.database.dbio: DBIDThreadID not found {DBIDThreadID}", xbmc.LOGERROR)
 
-def DBOpenRW(Databases, TaskId, SQLs, *, AllowDuringShutdown=False):
+def DBOpenRW(Databases, TaskId, SQLs, *, AllowDuringShutdown=False, TryOnly=False):
     Opened = []
     try:
         # All callers acquire multiple Kodi databases in the same order.
@@ -92,6 +92,8 @@ def DBOpenRW(Databases, TaskId, SQLs, *, AllowDuringShutdown=False):
             State = DBConnectionsRW.setdefault(DBID, [None, None, threading.Condition(threading.Lock()), False])
             with utils.SafeLock(State[2]):
                 while State[3]:
+                    if TryOnly:
+                        raise BlockingIOError
                     if utils.SystemShutdown and not AllowDuringShutdown:
                         raise InterruptedError("Database open cancelled")
                     State[2].wait(timeout=0.1)
@@ -103,7 +105,7 @@ def DBOpenRW(Databases, TaskId, SQLs, *, AllowDuringShutdown=False):
                     if utils.SystemShutdown and not AllowDuringShutdown:
                         raise InterruptedError("Database open cancelled")
                     try:
-                        State[0] = sqlite3.connect(utils.DatabaseFiles[DBID], timeout=0.1, check_same_thread=False)
+                        State[0] = sqlite3.connect(utils.DatabaseFiles[DBID], timeout=0 if TryOnly else 0.1, check_same_thread=False)
                         State[1] = State[0].cursor()
                         State[0].execute("PRAGMA temp_store=MEMORY")
                         State[0].execute("PRAGMA cache_size=-16384")
@@ -120,6 +122,8 @@ def DBOpenRW(Databases, TaskId, SQLs, *, AllowDuringShutdown=False):
                         State[0] = State[1] = None
                         Code = getattr(Error, "sqlite_errorcode", 0) & 255
                         Busy = Code in (5, 6) or str(Error).lower() in ("database is locked", "database table is locked")
+                        if TryOnly and Busy:
+                            raise BlockingIOError from Error
                         if not Busy or Attempt == 49:
                             raise
                         xbmc.sleep(100)

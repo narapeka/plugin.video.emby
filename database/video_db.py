@@ -465,6 +465,7 @@ class VideoDatabase:
 
     def delete_tvshow(self, KodiShowId, KodiPathId):
         SubcontentKodiIds = ()
+        self.delete_links_countries(KodiShowId, "tvshow")
         self.common_db.delete_artwork(KodiShowId, "tvshow")
         self.delete_links_tags(KodiShowId, "tvshow", None, True)
         self.cursor.execute("SELECT idSeason FROM seasons WHERE idShow = ?", (KodiShowId,))
@@ -1598,6 +1599,29 @@ class VideoDatabase:
         return Update
 
     # countries
+    def get_missing_series_countries(self, KodiIds):
+        self.cursor.execute("""
+            SELECT u.media_id, u.value FROM uniqueid u JOIN tvshow t ON t.idShow = u.media_id
+            WHERE u.media_type = 'tvshow' AND u.type = 'tmdb' AND u.value IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM country_link c
+                            WHERE c.media_type = 'tvshow' AND c.media_id = u.media_id)
+        """)
+        Missing = {}
+        for KodiId, TmdbId in self.cursor:
+            if KodiId in KodiIds and TmdbId.isascii() and TmdbId.isdecimal() and int(TmdbId) > 0:
+                Missing.setdefault(TmdbId, []).append(KodiId)
+        return Missing
+
+    def fill_series_countries(self, KodiId, TmdbId, Countries):
+        # The show may have been refreshed or replaced while TMDb was being queried.
+        self.cursor.execute("""
+            SELECT 1 FROM uniqueid WHERE media_type = 'tvshow' AND media_id = ?
+            AND type = 'tmdb' AND value = ? AND NOT EXISTS (
+                SELECT 1 FROM country_link WHERE media_type = 'tvshow' AND media_id = ?)
+        """, (KodiId, TmdbId, KodiId))
+        if self.cursor.fetchone():
+            self.add_countries_and_links(Countries, KodiId, "tvshow")
+
     def delete_links_countries(self, Media_id, media_type):
         self.cursor.execute("DELETE FROM country_link WHERE media_id = ? AND media_type = ?", (Media_id, media_type))
 
