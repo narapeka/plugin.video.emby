@@ -7,7 +7,7 @@ from functools import partial
 from collections import Counter
 import xbmc
 from core import movies, videos, musicvideo, folder, boxsets, genre, musicgenre, musicartist, musicalbum, audio, tag, person, studio, playlist, series, season, episode, common
-from helper import utils, cache, copy, xmls
+from helper import utils, cache, copy, xmls, series_regions
 from hooks import favorites
 from . import dbio, emby_db
 from emby.api import ItemQueryError
@@ -29,6 +29,8 @@ class Library:
         self.SettingsLoaded = False
         self.FirstSyncPending = False
         self.FirstSyncLock = threading.Lock()
+        self.SeriesRegions = series_regions.SeriesRegions(self)
+        self.SeriesRegionsChanged = False
         self.MovieResumeSession = None
         self.LockKodiStartSync = threading.Lock()
         self.StartupProgressThread = None
@@ -63,9 +65,9 @@ class Library:
 
         return self.SettingsLoaded and not utils.SystemShutdown
 
-    def open_Worker(self, WorkerId):
+    def open_Worker(self, WorkerId, *, IdleOnly=False):
         with utils.SafeLock(utils.SyncPauseCondition):
-            while self.Worker_is_paused(WorkerId):
+            while self.Worker_is_paused(WorkerId) or (IdleOnly and not series_regions.is_idle()):
                 utils.SyncPauseCondition.wait(timeout=0.1)
 
                 if utils.SystemShutdown or not self.SettingsLoaded:
@@ -87,6 +89,10 @@ class Library:
 
     def close_Worker(self, WorkerId, RefreshVideo, RefreshAudio, SQLs, *, ShowCompletion=False):
         self.close_EmbyDBRW(WorkerId, SQLs)
+        if self.SeriesRegionsChanged and WorkerId in (self.UpdateId, self.LibraryAddId):
+            self.SeriesRegionsChanged = False
+            if not self.LockKodiStartSync.locked():
+                self.SeriesRegions.schedule()
         if ShowCompletion:
             self.update_worker_progress(WorkerId, 100, utils.Translate(33925), "")
         utils.close_ProgressBar(WorkerId)
@@ -178,6 +184,7 @@ class Library:
         finally:
             del Database._AnalyzeBulkIndexes
 
+    @series_regions.pause_during_sync()
     def write_EmbyDB(self, WorkerId, Write):
         SQLs = self.open_EmbyDBRW(WorkerId, True)
         try:
@@ -575,8 +582,10 @@ class Library:
         self.userdata(UserDataItems, False, False)
         return True
 
+    @series_regions.pause_during_sync()
     def KodiStartSync(self, Firstrun):  # Threaded by caller -> emby.py
         with ExitStack() as Startup:
+            Startup.callback(self.SeriesRegions.schedule)
             Startup.callback(utils.unset_SyncLock)
             Startup.enter_context(utils.SafeLock(self.LockKodiStartSync))
             if not utils.startsyncenabled or utils.SystemShutdown:
@@ -688,6 +697,7 @@ class Library:
                 self.FirstSyncPending = False
 
     # Userdata change is an high priority task
+    @series_regions.pause_during_sync()
     def worker_userdata(self, IncrementalSync, *, SkipEmptyCheck=False):
         if not self.wait_DatabaseInit(self.UserDataId):
             return False
@@ -805,6 +815,7 @@ class Library:
             else: # skip if item is not synced
                 yield False, MetaData
 
+    @series_regions.pause_during_sync()
     def worker_update(self, IncrementalSync):
         while True: # While running update additional updates migth be addded
             with utils.SafeLock(LockLowPriorityWorkers):
@@ -954,6 +965,7 @@ class Library:
                         yield False, {'Id': UpdateItemsIdTemp}
                 UpdateItemsData.clear()
 
+    @series_regions.pause_during_sync()
     def worker_remove(self, IncrementalSync):
         with utils.SafeLock(LockLowPriorityWorkers):
             if not self.wait_DatabaseInit(self.RemoveId):
@@ -1053,6 +1065,7 @@ class Library:
             if not FoundRemoveItems:
                 yield False, {'Id': RemoveItem[0]}
 
+    @series_regions.pause_during_sync()
     def worker_library_remove(self):
         with utils.SafeLock(LockLibraryOps):
             with utils.SafeLock(LockLowPriorityWorkers):
@@ -1123,6 +1136,7 @@ class Library:
 
         return True
 
+    @series_regions.pause_during_sync()
     def worker_library_add(self):
         with utils.SafeLock(LockLibraryOps):
             with utils.SafeLock(LockLowPriorityWorkers):
@@ -1538,6 +1552,7 @@ class Library:
         except sqlite3.Error:
             return None
 
+    @series_regions.pause_during_sync()
     def RunJobs(self, IncrementalSync, DropJobs):
         if utils.SystemShutdown or not self.SettingsLoaded or self.JobBusy:
             return False

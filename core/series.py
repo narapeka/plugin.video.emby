@@ -1,4 +1,4 @@
-from helper import utils
+from helper import series_regions, utils
 from . import common, genre, tag, studio, person
 
 
@@ -48,15 +48,20 @@ class Series:
                 return False
 
             Item['KodiItemId'] = self.SQLs["video"].create_entry_tvshow()
-        else:
-            if Item['Name'] == "--NO INFO--": # Skip injected items updates
-                return False
+        elif Item['Name'] == "--NO INFO--": # Skip injected items updates
+            return False
 
+        Countries = series_regions.country_names(Item['ProductionLocations'])
+        TmdbId = next((str(Value).strip() for Key, Value in Item['ProviderIds'].items()
+                       if Key.lower() == "tmdb" and Value), "")
+        if Item['UpdateItem']:
             KodiLibraryTagIds = self.SQLs["emby"].get_KodiSpecialTagIds()
             self.SQLs["video"].delete_links_actors(Item['KodiItemId'], "tvshow")
             self.SQLs["video"].delete_links_director(Item['KodiItemId'], "tvshow")
             self.SQLs["video"].delete_links_writer(Item['KodiItemId'], "tvshow")
-            self.SQLs["video"].delete_links_countries(Item['KodiItemId'], "tvshow")
+            # A metadata refresh without locations must preserve the previous TMDb lookup.
+            if Countries or self.SQLs["video"].get_UniqueIds(Item['KodiItemId'], "tvshow").get("tmdb", "") != TmdbId:
+                self.SQLs["video"].delete_links_countries(Item['KodiItemId'], "tvshow")
             self.SQLs["video"].delete_links_genres(Item['KodiItemId'], "tvshow")
             self.SQLs["video"].delete_links_studios(Item['KodiItemId'], "tvshow")
             self.SQLs["video"].delete_links_tags(Item['KodiItemId'], "tvshow", KodiLibraryTagIds, False)
@@ -69,7 +74,10 @@ class Series:
         common.set_Actor_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["CastItems"])
         common.set_Writer_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["WritersItems"])
         common.set_Director_links(Item['KodiItemId'], self.SQLs, "tvshow", Item["DirectorsItems"])
-        self.SQLs["video"].add_countries_and_links(Item['ProductionLocations'], Item['KodiItemId'], "tvshow")
+        if Countries:
+            self.SQLs["video"].add_countries_and_links(Countries, Item['KodiItemId'], "tvshow")
+        elif TmdbId:
+            self.Library.SeriesRegionsChanged = True
         if Item['UpdateItem']:
             self.SQLs["video"].common_db.replace_artwork(Item['KodiArtwork'], Item['KodiItemId'], "tvshow")
         else:

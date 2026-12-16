@@ -693,6 +693,10 @@ class EmbyDatabase:
         self._set_sync_kodi_id("Season", EmbyId, KodiId)
         self._record_existing_emby_id("Season", EmbyId)
 
+    def get_synced_series_ids(self):
+        self.cursor.execute("SELECT DISTINCT KodiId FROM Series WHERE KodiId > 0")
+        return {Row[0] for Row in self.cursor}
+
     def add_reference_series(self, EmbyId, EmbyLibraryId, KodiId, EmbyPresentationKey, KodiPathId):
         self.cursor.execute("INSERT OR REPLACE INTO Series (EmbyId, KodiId, EmbyFavourite, EmbyPresentationKey, KodiPathId) VALUES (?, ?, 0, ?, ?)", (EmbyId, KodiId, EmbyPresentationKey, KodiPathId))
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
