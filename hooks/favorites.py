@@ -8,15 +8,13 @@ from core import movies, videos, musicvideo, boxsets, musicartist, musicalbum, a
 from database import dbio
 
 KodiFavFile = "special://profile/favourites.xml"
-FavoriteUpdatedByEmby = False
+FavoriteUpdates = set()
 FavoriteUpdateLock = threading.Lock()
 
 
 def monitor_Favorites():
-    global FavoriteUpdatedByEmby
-    FavoriteUpdatedByEmby = False
-    FavoritesCached = get_Favorites()
-    FavoriteTimestamp = 0
+    FavoritesCached = {favorite_key(Fav): Fav for Fav in get_Favorites()["Favorites"]}
+    FavoriteTimestamp = None
     FavFileExits = False
 
     while True:
@@ -28,37 +26,24 @@ def monitor_Favorites():
 
         if FavFileExits:
             Stats = xbmcvfs.Stat(KodiFavFile)
-            TimestampReadOut = Stats.st_mtime()
+            TimestampReadOut = (Stats.st_mtime(), Stats.st_size())
         else:
             continue
 
-        # Skip favorite update
-        with utils.SafeLock(FavoriteUpdateLock):
-            if FavoriteUpdatedByEmby:
-                FavoriteUpdatedByEmby = False
-                FavoritesCached = get_Favorites()
-                continue
-
-        # Check if favorite.xml file has changed (by timestamp)
-        if FavoriteTimestamp < TimestampReadOut:
-            Trigger = bool(FavoriteTimestamp)
+        # Gen and the user can update different libraries during the same polling interval.
+        if FavoriteTimestamp != TimestampReadOut or FavoriteUpdates:
             FavoriteTimestamp = TimestampReadOut
-            FavoritesCurrent = get_Favorites()
+            with utils.SafeLock(FavoriteUpdateLock):
+                FavoritesCurrent = get_Favorites()
+                Current = {favorite_key(Fav): Fav for Fav in FavoritesCurrent["Favorites"]}
+                FavoritesRemoved = [Fav for Key, Fav in FavoritesCached.items() if Key not in Current and Key not in FavoriteUpdates]
+                FavoritesAdded = [Fav for Key, Fav in Current.items() if Key not in FavoritesCached and Key not in FavoriteUpdates]
+                FavoriteUpdates.clear()
+                FavoritesCached = Current
 
-            if Trigger:
-                FavoritesRemoved = []
-                FavoritesAdded = []
-
-                # detect removed favorites
-                for FavoriteCached in FavoritesCached["Favorites"]:
-                    if FavoriteCached not in FavoritesCurrent["Favorites"]:
-                        FavoritesRemoved.append(FavoriteCached)
-
-                # detect added favorites
-                for FavoriteCurrent in FavoritesCurrent["Favorites"]:
-                    if FavoriteCurrent not in FavoritesCached["Favorites"]:
-                        FavoritesAdded.append(FavoriteCurrent)
-
+            if utils.SyncFavorites and (FavoritesRemoved or FavoritesAdded):
+                MovieOwners = movie_owners(FavoritesRemoved + FavoritesAdded)
+                UpdatedMovies = set()
                 for Index, FavoritesChanged in enumerate((FavoritesRemoved, FavoritesAdded)):
                     isAdded = bool(Index)
 
@@ -76,7 +61,12 @@ def monitor_Favorites():
                             continue
 
                         # get metadata
-                        if Path.startswith("videodb://tvshows/titles/"):
+                        if Path in MovieOwners:
+                            KodiItemId = MovieOwners[Path]
+                            if (KodiItemId, isAdded) in UpdatedMovies:
+                                continue
+                            UpdatedMovies.add((KodiItemId, isAdded))
+                        elif Path.startswith("videodb://tvshows/titles/"):
                             Temp = Path.split("/")
 
                             if Temp[5] and Temp[5] != "-1":
@@ -175,7 +165,15 @@ def monitor_Favorites():
                                 ServerId = FolderIds[4]
 
                         # get additional metadata
-                        if not EmbyId or not EmbyType:
+                        if Path in MovieOwners:
+                            Servers = (ServerId,) if ServerId in utils.EmbyServers else utils.EmbyServers
+                            for ServerId in Servers:
+                                embydb = dbio.DBOpenRO(ServerId, "favorite_movie")
+                                EmbyId, EmbyType = embydb.get_favorite_movie(KodiItemId)
+                                dbio.DBCloseRO(ServerId, "favorite_movie")
+                                if EmbyId:
+                                    break
+                        elif not EmbyId or not EmbyType:
                             if KodiItemId == -1:
                                 if ValidImage:
                                     MetaIds = ValidImage.split("-")
@@ -249,7 +247,31 @@ def monitor_Favorites():
                             utils.ItemSkipUpdate.append(str(EmbyId))
                             utils.EmbyServers[ServerId].API.favorite(EmbyId, isAdded)
 
-            FavoritesCached = get_Favorites()
+def favorite_key(Favorite):
+    # Kodi returns a window name even when the request used the numeric window ID.
+    return Favorite["type"], get_path(Favorite)[0] or Favorite.get("window", "")
+
+def movie_owners(Favorites):
+    # A legacy Kodi versions folder and Gen's PlayMedia URL may identify the same movie.
+    # Only send changes for the exact owners. Emby decides which copies share user data.
+    Owners = {}
+    Media = set()
+    for Favorite in Favorites:
+        Path, IsMedia = get_path(Favorite)
+        if Path.startswith("videodb://movies/"):
+            Parts = Path.partition("?")[0].rstrip("/").split("/")
+            if Parts[-1] == "-2" and Parts[-2].isdecimal():
+                Owners[Path] = int(Parts[-2])
+        elif IsMedia and Favorite["type"] == "media":
+            Media.add(Path)
+
+    if Media:
+        VideoDB = dbio.DBOpenRO("video", "favorite_movies")
+        try:
+            Owners.update(VideoDB.get_favorite_movie_ids(Media))
+        finally:
+            dbio.DBCloseRO("video", "favorite_movies")
+    return Owners
 
 def get_Favorites():
     Result = utils.SendJson("Favourites.GetFavourites", '{"properties":["windowparameter", "path", "thumbnail", "window"]}', False).get("result", {})
@@ -362,13 +384,12 @@ def get_existing_favorite(Favorite, Favorites, PathCheck):
     return FoundInPath, FoundInPathFiltered, PathIndex, bool(Path)
 
 def send_favorite(Favorite, DuringReset=False):
-    global FavoriteUpdatedByEmby
-
     with utils.SafeLock(FavoriteUpdateLock):
         if utils.SystemShutdown and not DuringReset:
             return
 
-        FavoriteUpdatedByEmby = True
+        # AddFavourite toggles. A remove/add pair for a title or image edit cancels out.
+        FavoriteUpdates.symmetric_difference_update((favorite_key(Favorite),))
         FavoriteTitle = Favorite["title"].replace('"', '\\"')
 
         if 'path' in Favorite:
@@ -396,7 +417,7 @@ def emby_change_Favorite(): # Threaded / queued
         idx = 0
 
         for fav in reversed(Favorites):
-            FavKey = emby_proxy_identity(fav[2]) or fav[2]
+            FavKey = ("movie", fav[6]) if len(fav) == 7 else emby_proxy_identity(fav[2]) or fav[2]
             if FavKey not in seen:
                 seen.add(FavKey)
                 filtered[idx] = fav
@@ -404,9 +425,32 @@ def emby_change_Favorite(): # Threaded / queued
 
         Favorites = filtered[:idx]
 
+        MovieFavorites = {}
+        Owners = {}
+        if any(len(Favorite) == 7 for Favorite in Favorites):
+            Owners = movie_owners(FavoritesCurrent["Favorites"])
+            for Existing in FavoritesCurrent["Favorites"]:
+                Owner = Owners.get(get_path(Existing)[0])
+                if Owner is not None:
+                    MovieFavorites.setdefault(Owner, []).append(Existing)
+
         # Updated favorites
         for Favorite in Favorites: # Favorite = (ImageUrl, IsFavorite, FullPath, Title, "media", WindowId)
+            if len(Favorite) == 7: # Movie, with Kodi owner ID
+                ExistingMovies = MovieFavorites.get(Favorite[6], [])
+                if ExistingMovies and not Favorite[1]:
+                    for Existing in ExistingMovies:
+                        send_favorite(Existing)
+                    continue
+                if ExistingMovies and Owners.get(Favorite[2]) != Favorite[6]:
+                    # The user changed the default file, or kept a Kodi versions folder.
+                    continue
+
             FoundInPath, FoundInPathFiltered, FoundIndex, isValid = get_existing_favorite(None, FavoritesCurrent, Favorite[2])
+            if len(Favorite) == 7 and FoundInPathFiltered:
+                # A stripped query is not an identity. Other versions and legacy
+                # folders for this owner have already been handled above.
+                FoundInPathFiltered = False
 
             if not isValid:
                 continue

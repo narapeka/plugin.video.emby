@@ -180,9 +180,12 @@ class WebSocket:
                                 ItemData.get("PlaybackPositionTicks"), ItemData.get("PlayCount"), ItemData.get("IsFavorite"),
                                 ItemData.get("Played"), ItemData.get("LastPlayedDate"), ItemData.get("PlayedPercentage"))
 
-                        UpdateData = self.get_userdata_updates(ItemsUserData)
+                        RelatedMovies = []
+                        UpdateData = self.get_userdata_updates(ItemsUserData, RelatedMovies)
                         if UpdateData:
                             self.LibraryChangedQueue.put((("userdata", UpdateData),))
+                        if RelatedMovies:
+                            self.LibraryChangedQueue.put((("movie_favorites", RelatedMovies),))
                     elif IncomingData['MessageType'] == 'LibraryChanged':
                         ItemsUpdated = IncomingData['Data']['ItemsUpdated'] + IncomingData['Data']['ItemsAdded']
                         ItemsRemoved = IncomingData['Data']['ItemsRemoved']
@@ -304,16 +307,26 @@ class WebSocket:
             utils.update_ProgressBar(f"{self.RefreshTaskId}_{Name}", Progress,
                 utils.Translate(33199), f"{utils.Translate(33411)}: {Name}")
 
-    def get_userdata_updates(self, Items):
+    def get_userdata_updates(self, Items, RelatedMovies=None):
         SkipIds = {ItemId for ItemId in utils.ItemSkipUpdate if not ItemId.startswith("KODI")}
         RelatedItems = set()
         SeriesKeys = set()
         Updates = []
+        Favorites = {Item['ItemId']: Item['IsFavorite'] for Item in Items
+                     if Item.get('IsFavorite') is not None and utils.SyncFavorites}
 
-        if SkipIds:
+        if SkipIds or Favorites:
             ServerId = self.ServerData['ServerId']
             EmbyDB = dbio.DBOpenRO(ServerId, "UserDataChanged")
             try:
+                if Favorites:
+                    ChangedMovies, RelatedIds = EmbyDB.movie_favorite_changes(Favorites)
+                    if RelatedMovies is not None:
+                        RelatedMovies.extend(RelatedIds)
+                    # Keep the favorite confirmation even when local playback data takes precedence.
+                    for ItemId in SkipIds.intersection(ChangedMovies):
+                        Updates.append((ItemId, "Movie", None, None, Favorites[ItemId], None, None, None, None))
+
                 for SkipId in SkipIds:
                     SeriesKey = (EmbyDB.get_embypresentationkey_by_id_embytype(SkipId, ("Episode",)) or "").partition("_")[0]
                     if SeriesKey:
@@ -344,6 +357,21 @@ class WebSocket:
                     Item.get("IsFavorite"), Item.get("Played"), Item.get("LastPlayedDate"),
                     Item.get("PlayedPercentage"), Item.get("UnplayedItemCount"), Item.get("RunTimeTicks")))
         return Updates
+
+    def sync_movie_favorites(self, Ids):
+        # Emby may share user data across libraries but notify only one item.
+        # Check the actual flags on this server without copying any playstate.
+        Updates = []
+        for Offset in range(0, len(Ids), 100):
+            Params = {"Ids": ",".join(Ids[Offset:Offset + 100]), "Fields": "UserData",
+                      "EnableImages": False, "EnableTotalRecordCount": False}
+            Result = self.API.request_items(f"Users/{self.ServerData['UserId']}/Items", Params, None)
+            for Item in Result.get("Items", ()):
+                Favorite = Item.get("UserData", {}).get("IsFavorite")
+                if Favorite is not None:
+                    cache.update_userdata_Emby(Item["Id"], self.ServerData["ServerId"], None, None, Favorite, None, None, None)
+                    Updates.append((Item["Id"], "Movie", None, None, Favorite, None, None, None, None))
+        self.library.userdata(Updates, True)
 
     def EmbyServerSyncCheck(self):
 
@@ -413,6 +441,8 @@ class WebSocket:
                         self.library.updated(Items, True, False)
                     elif Event == "userdata":
                         self.library.userdata(Items, True, False)
+                    elif Event == "movie_favorites":
+                        self.sync_movie_favorites(Items)
                     break
                 except sqlite3.OperationalError as Error:
                     if Attempt == 0 and not utils.sleep(1):
@@ -428,5 +458,5 @@ class WebSocket:
 
             if Event == "userdata":
                 self.library.worker_userdata(True)
-            elif not self.EmbyServerSyncCheckIdleEvent.is_set():
+            elif Event != "movie_favorites" and not self.EmbyServerSyncCheckIdleEvent.is_set():
                 utils.unset_SyncLock()

@@ -291,6 +291,7 @@ class EmbyDatabase:
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_EmbyLibraryMapping_EmbyMusicGenreId_EmbyLibraryId on EmbyLibraryMapping (EmbyMusicGenreId, EmbyLibraryId)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_MediaSources_Path on MediaSources (Path)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_Movie_EmbyFolder on Movie (EmbyFolder)")
+            self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_Movie_TmdbId on Movie (TmdbId) WHERE TmdbId IS NOT NULL")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_Video_EmbyFolder on Video (EmbyFolder)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_Video_EmbyParentId on Video (EmbyParentId)")
             self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_Episode_EmbyFolder on Episode (EmbyFolder)")
@@ -328,6 +329,7 @@ class EmbyDatabase:
             self.cursor.execute("DROP INDEX IF EXISTS idx_MediaSources_EmbyId")
             self.cursor.execute("DROP INDEX IF EXISTS idx_MediaSources_Path")
             self.cursor.execute("DROP INDEX IF EXISTS idx_Movie_EmbyFolder")
+            self.cursor.execute("DROP INDEX IF EXISTS idx_Movie_TmdbId")
             self.cursor.execute("DROP INDEX IF EXISTS idx_Video_EmbyFolder")
             self.cursor.execute("DROP INDEX IF EXISTS idx_Video_EmbyParentId")
             self.cursor.execute("DROP INDEX IF EXISTS idx_Episode_EmbyFolder")
@@ -884,6 +886,23 @@ class EmbyDatabase:
 
     def update_favourite(self, EmbyFavourite, EmbyId, EmbyType):
         self.cursor.execute(f"UPDATE {EmbyType} SET EmbyFavourite = ? WHERE EmbyId = ?", (EmbyFavourite, EmbyId))
+
+    def movie_favorite_changes(self, Favorites):
+        Changed = set()
+        Owners = set()
+        for EmbyId, Favorite in Favorites.items():
+            self.cursor.execute("SELECT KodiId, TmdbId FROM Movie WHERE EmbyId = ? AND KodiId > 0 AND EmbyFavourite IS NOT ?",
+                                (EmbyId, Favorite))
+            Movie = self.cursor.fetchone()
+            if not Movie:
+                continue
+            Changed.add(EmbyId)
+            if Movie[1]:
+                self.cursor.execute("SELECT DISTINCT KodiId FROM Movie WHERE TmdbId = ? AND KodiId > 0 AND KodiId <> ?",
+                                    (Movie[1], Movie[0]))
+                Owners.update(Row[0] for Row in self.cursor.fetchall())
+        Ids = (self.get_favorite_movie(Owner)[0] for Owner in Owners)
+        return Changed, [str(Id) for Id in Ids if Id and str(Id) not in Favorites]
 
     def update_EmbyLibraryMapping(self, EmbyId, EmbyLibraryId):
         self.cursor.execute("INSERT OR IGNORE INTO EmbyLibraryMapping (EmbyLibraryId, EmbyId) VALUES (?, ?)", (EmbyLibraryId, EmbyId))
@@ -1488,6 +1507,19 @@ class EmbyDatabase:
                             (KodiItemId, VersionCount))
         Rows = self.cursor.fetchall()
         return Rows[0][0] if len(Rows) == 1 else None
+
+    def get_favorite_movie(self, KodiItemId):
+        self.cursor.execute("SELECT EmbyId FROM Movie WHERE KodiId = ?", (KodiItemId,))
+        Rows = self.cursor.fetchall()
+        if len(Rows) > 1:
+            return self.get_movie_group_primary(KodiItemId, len(Rows)), "Movie"
+        if Rows:
+            return Rows[0][0], "Movie"
+
+        # Gen also stores home videos in Kodi's movie table.
+        self.cursor.execute("SELECT EmbyId FROM Video WHERE KodiId = ?", (KodiItemId,))
+        Row = self.cursor.fetchone()
+        return Row[0] if Row else None, "Video"
 
     def get_movieversions(self, EmbyId):
         self.cursor.execute("SELECT KodiId FROM Movie WHERE EmbyId = ?", (EmbyId,))
