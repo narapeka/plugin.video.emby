@@ -151,6 +151,43 @@ class VideoDatabase:
 
         return 0
 
+    def get_favorite_movie_ids(self, Paths):
+        # Use the native path/file indexes. A movie can have several files and its default can change.
+        Rows = []
+        FullNames = []
+        Owners = {}
+        for Path in Paths:
+            if Path.startswith(("stack://", "plugin://")):
+                FullNames.append(Path)
+                continue
+            Base, Separator, Options = Path.partition("|")
+            # A direct HTTP filename includes its opaque query, which can contain slashes.
+            Address = Base.partition("?")[0].partition("#")[0] if Base.startswith(("http://", "https://")) else Base
+            Split = max(Address.rfind("/"), Address.rfind("\\")) + 1
+            Rows.append((Base[:Split] + Separator + Options, Base[Split:], Path))
+
+        for Start in range(0, len(Rows), 250):
+            Batch = Rows[Start:Start + 250]
+            Values = ",".join(["(?,?,?)"] * len(Batch))
+            self.cursor.execute(f"""WITH targets(folder, filename, url) AS (VALUES {Values})
+                SELECT targets.url, MIN(v.idMedia) FROM targets
+                JOIN path p ON p.strPath = targets.folder
+                JOIN files f ON f.idPath = p.idPath AND f.strFilename = targets.filename
+                JOIN videoversion v ON v.idFile = f.idFile
+                WHERE v.media_type = 'movie' AND v.itemType = ?
+                GROUP BY targets.url HAVING MIN(v.idMedia) = MAX(v.idMedia)""",
+                [Value for Row in Batch for Value in Row] + [VideoversionTypes["regular"]])
+            Owners.update(self.cursor)
+        for Start in range(0, len(FullNames), 250):
+            Batch = FullNames[Start:Start + 250]
+            Placeholders = ",".join("?" * len(Batch))
+            self.cursor.execute(f"""SELECT f.strFilename, MIN(v.idMedia) FROM files f
+                JOIN videoversion v USING(idFile) WHERE f.strFilename IN ({Placeholders})
+                AND v.media_type = 'movie' AND v.itemType = ?
+                GROUP BY f.strFilename HAVING MIN(v.idMedia) = MAX(v.idMedia)""", (*Batch, VideoversionTypes["regular"]))
+            Owners.update(self.cursor)
+        return Owners
+
     # Favorite for content
     def get_favoriteData(self, KodiFileId, KodiItemId, ContentType):
         Image = ""
