@@ -173,7 +173,7 @@ class Views:
         self.LibrarySynced = LibrarySynced
         self.API = API
         self.ViewItems = ViewItems
-        self.ViewOrder = {}
+        self.ViewOrder = None
         self.NodesSynced = []
         self.NodeUpdateLock = Lock()
 
@@ -182,31 +182,36 @@ class Views:
             self._update_nodes(RemoveEmpty)
 
     def _update_nodes(self, RemoveEmpty):
+        # Keep the last published libraries available when starting offline.
+        if self.ViewOrder is None and not RemoveEmpty:
+            return
+
         Synced = {}
-        for LibraryId, _, ItemType, _ in tuple(self.LibrarySynced):
-            Synced.setdefault(str(LibraryId), set()).add(ItemType)
+        for LibraryId, LibraryName, ItemType, _ in tuple(self.LibrarySynced):
+            Synced.setdefault(str(LibraryId), (LibraryName, set()))[1].add(ItemType)
 
         Nodes = []
+        Libraries = []
 
         for LibraryId, Data in list(self.ViewItems.items()):
             if utils.SystemShutdown:
                 return
 
             Name, LibraryType, Icon = Data
-            Types = Synced.get(str(LibraryId))
-            if not Types:
+            if str(LibraryId) not in Synced:
                 continue
+            SyncedName, Types = Synced[str(LibraryId)]
 
-            if LibraryType == "mixed":
+            # Only publish media types whose sync completed. A library can already have
+            # tag or genre records while its titles are still being imported.
+            if LibraryType in ("movies", "homevideos", "tvshows", "mixed"):
                 ContentTypes = []
-                if Types.intersection(("Movie", "Video")):
+                if LibraryType != "tvshows" and Types.intersection(("Movie", "Video")):
                     ContentTypes.append("movies")
-                if "Series" in Types:
+                if LibraryType in ("tvshows", "mixed") and "Series" in Types:
                     ContentTypes.append("tvshows")
-                if Types.intersection(("Audio", "MusicAlbum", "MusicArtist")):
+                if LibraryType == "mixed" and Types.intersection(("Audio", "MusicAlbum", "MusicArtist")):
                     ContentTypes.append("music")
-            elif LibraryType == "homevideos":
-                ContentTypes = ("movies",)
             elif LibraryType == "playlists":
                 ContentTypes = ("playlistsaudio", "playlistsvideo")
                 self.restore_playlist_nodes()
@@ -219,19 +224,42 @@ class Views:
                 Label = f"{Name} ({ContentType})" if LibraryType == "mixed" and ContentType != "music" else Name
                 Tag = f"EmbyLibraryId-{LibraryId}" if ContentType in ("music", "audiobooks", "podcasts") else Name
                 FolderName = "Playlists" if LibraryType == "playlists" else Name
+                if ContentType in ("movies", "tvshows"):
+                    # Server renames change the label. Keep the tag of existing Kodi items
+                    # and the corresponding library:// folder stable until a resync.
+                    Tag = FolderName = SyncedName
+                    Order = self.ViewOrder[LibraryId]
+                    Libraries.append(f'  <library type="{ContentType}" order="{Order}">'
+                                     f'<name>{utils.encode_XML(Name)}</name><tag>{utils.encode_XML(Tag)}</tag>'
+                                     f'<icon>{utils.encode_XML(Icon)}</icon></library>\n')
                 Nodes.extend(self.add_nodes(ContentType, FolderName, Label, Tag, Icon, LibraryId))
 
         if self.ServerData["ServerId"] and Nodes:
             Nodes.extend(self.add_nodes("rootvideo"))
             Nodes.extend(self.add_nodes("rootaudio"))
             self.restore_musicgenre_nodes()
-        elif self.ServerData["ServerId"] and RemoveEmpty:
+        elif self.ServerData["ServerId"]:
             self.delete_root_nodes()
         self.NodesSynced = Nodes
-        if self.ViewOrder:
-            xbmc.executebuiltin("NotifyAll(plugin.service.emby-next-gen,OnLibraryViewOrderUpdated)")
+        if Nodes:
+            self.publish_video_libraries(Libraries)
+
+    def publish_video_libraries(self, Libraries):
+        Path = f"special://profile/library/emby_libraries_{self.ServerData['ServerId']}.xml"
+        if Libraries:
+            XML = XML_HEADER + "<libraries>\n" + "".join(Libraries) + "</libraries>\n"
+            if xbmcvfs.exists(Path) and utils.readFileString(Path) == XML:
+                return
+            utils.writeFileAtomic(Path, XML.encode("utf-8"))
+        elif xbmcvfs.exists(Path):
+            utils.delFile(Path)
+        else:
+            return
+
+        xbmc.executebuiltin("NotifyAll(plugin.service.emby-next-gen,OnMediaLibrariesUpdated)")
 
     def delete_root_nodes(self):
+        self.publish_video_libraries([])
         for Media, Content in (("video", "rootvideo"), ("music", "rootaudio")):
             for Node in SyncNodes[Content]:
                 utils.delFile(f"special://profile/library/{Media}/{Node[0]}_{self.ServerData['ServerId']}.xml")
@@ -436,7 +464,8 @@ class Views:
         else:
             return
 
-        self.ViewOrder = {Library['Id']: Position for Position, Library in enumerate(Libraries, 1)}
+        ViewOrder = {Library['Id']: Position for Position, Library in enumerate(Libraries, 1)}
+        ViewItems = {}
         for library in Libraries:
             if library['Type'] == 'Channel':
                 continue
@@ -448,7 +477,19 @@ class Views:
             if "Primary" in library["ImageTags"]:
                 IconPath = utils.image_url(self.ServerData['ServerId'], library['Id'], 'Primary', library['ImageTags']['Primary'], "Library")
 
-            self.ViewItems[library['Id']] = [utils.decode_XML(library['Name']), library['ContentType'], IconPath]
+            ViewItems[library['Id']] = [utils.decode_XML(library['Name']), library['ContentType'], IconPath]
+
+        with utils.SafeLock(self.NodeUpdateLock):
+            if self.ViewOrder == ViewOrder and self.ViewItems == ViewItems:
+                return False
+            self.ViewOrder = ViewOrder
+            self.ViewItems.clear()
+            self.ViewItems.update(ViewItems)
+        return True
+
+    def refresh_views(self):
+        if self.update_views():
+            self.update_nodes()
 
     def delete_node_by_id(self, LibraryId):
         if LibraryId not in self.ViewItems:
@@ -468,7 +509,8 @@ class Views:
         with utils.SafeLock(self.NodeUpdateLock):
             for ContentType in ContentTypes:
                 Media = "music" if utils.ContentTypes.get(ContentType) == "audio" else "video"
-                Filename = f"emby_{ContentType}_{utils.valid_Filename(Name)}"
+                FolderName = self.API.LibrarySyncedNames.get(LibraryId, Name) if ContentType in ("movies", "tvshows") else Name
+                Filename = f"emby_{ContentType}_{utils.valid_Filename(FolderName)}"
                 Folder = f"special://profile/library/{Media}/{Filename}/"
                 if LibraryType == "playlists":
                     _, Files = xbmcvfs.listdir(Folder)

@@ -186,9 +186,15 @@ class WebSocket:
                             self.LibraryChangedQueue.put((("userdata", UpdateData),))
                         if RelatedMovies:
                             self.LibraryChangedQueue.put((("movie_favorites", RelatedMovies),))
+                    elif IncomingData['MessageType'] in ('UserUpdated', 'UserConfigurationUpdated'):
+                        self.LibraryChangedQueue.put((("views", ()),))
                     elif IncomingData['MessageType'] == 'LibraryChanged':
                         ItemsUpdated = IncomingData['Data']['ItemsUpdated'] + IncomingData['Data']['ItemsAdded']
                         ItemsRemoved = IncomingData['Data']['ItemsRemoved']
+
+                        # A previously hidden synced view can reappear with the same id.
+                        if any(str(ItemId) in self.library.LibrarySyncedNames for ItemId in ItemsUpdated + ItemsRemoved):
+                            self.LibraryChangedQueue.put((("views", ()),))
 
                         # Reset cache
                         for ItemId in ItemsRemoved:
@@ -425,8 +431,13 @@ class WebSocket:
                 break
 
             Event, Items = IncomingData
-            if Event == "reconnect":
+            if Event in ("reconnect", "views"):
                 if self.WebsocketRunning[0] and not utils.SystemShutdown:
+                    try:
+                        self.library.Views.refresh_views()
+                    except Exception as Error:
+                        xbmc.log(f"EMBY.hooks.websocket: View refresh failed: {type(Error).__name__}", xbmc.LOGERROR)
+                if Event == "reconnect" and self.WebsocketRunning[0] and not utils.SystemShutdown:
                     try:
                         self.library.KodiStartSync(False)
                     except Exception as Error:

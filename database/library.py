@@ -202,11 +202,10 @@ class Library:
         self.write_EmbyDB("set_syncdate", save)
 
     def load_LibrarySynced(self, SQLs):
-        self.LibrarySynced.clear()
+        self.LibrarySynced[:] = SQLs["emby"].get_LibrarySynced()
         self.LibrarySyncedKodiDBs.clear()
         self.LibrarySyncedNames.clear()
         self.LibrarySyncedContent.clear()
-        self.LibrarySynced.extend(SQLs["emby"].get_LibrarySynced())
         LibrarySyncedMirrows = SQLs["emby"].get_LibrarySyncedMirrow()
 
         for LibrarySyncedMirrowId, LibrarySyncedMirrowName, LibrarySyncedMirrowEmbyType, LibrarySyncedMirrowKodiDBs in LibrarySyncedMirrows:
@@ -1606,6 +1605,7 @@ class Library:
     # Select from libraries synced. Either update or repair libraries.
     # Send event back to service.py
     def select_libraries(self, mode):
+        self.Views.refresh_views()
         LibrariesSelected = ()
         LibrariesSelectedIds = ()
         cache.reset()
@@ -1618,7 +1618,8 @@ class Library:
                 if LibrarySyncedName != "shared" and LibrarySyncedId not in PendingSyncRemoved:
                     if LibrarySyncedId not in LibrariesSelectedIds:
                         LibrariesSelectedIds += (LibrarySyncedId,)
-                        LibrariesSelected += ({'Id': LibrarySyncedId, 'Name': LibrarySyncedName},)
+                        Name = self.Views.ViewItems.get(LibrarySyncedId, (LibrarySyncedName,))[0]
+                        LibrariesSelected += ({'Id': LibrarySyncedId, 'Name': Name},)
         else: # AddLibrarySelection
             AvailableLibs = copy.Object(self.Views.ViewItems)
             PendingSyncAdded = embydb.get_LibraryAdd_EmbyLibraryIds()
@@ -1720,7 +1721,8 @@ class Library:
                 if LibraryId in self.Views.ViewItems:
                     ViewData = self.Views.ViewItems[LibraryId]
                     library_type = ViewData[1]
-                    library_name = ViewData[0]
+                    # Updating an existing sync keeps its Kodi tag. Repair creates a fresh sync.
+                    library_name = self.LibrarySyncedNames[LibraryId] if mode == 'UpdateLibrarySelection' else ViewData[0]
 
                     # content specific libraries
                     if library_type == 'mixed':

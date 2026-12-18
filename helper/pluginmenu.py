@@ -606,6 +606,10 @@ def reset_all():
 
     favorites.clear_reset_favorites(ServerIds)
     utils.delete_nodes()
+    _, Catalogs = xbmcvfs.listdir("special://profile/library/")
+    for Name in Catalogs:
+        if Name.startswith("emby_libraries_") and Name.endswith(".xml"):
+            utils.delFile(f"special://profile/library/{Name}")
     utils.delete_playlists()
     clear_media_databases()
 
