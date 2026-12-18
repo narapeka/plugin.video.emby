@@ -8,6 +8,8 @@ from . import utils
 
 
 InitialSettings = Path(__file__).parent.parent / "resources" / "initial-settings"
+AdvancedSettingsPath = "special://profile/advancedsettings.xml"
+ArtworkLimits = {"imageres": 1440, "fanartres": 2160}
 
 
 # Create master lock compatible sources.
@@ -161,7 +163,7 @@ def load_defaultvideosettings():
 def load_video_resume_limits():
     IgnoreStartSeconds = 180
     IgnoreEndPercent = 8.0
-    ProfileSettings = "special://profile/advancedsettings.xml"
+    ProfileSettings = AdvancedSettingsPath
     if not xbmcvfs.exists(ProfileSettings):
         ProfileSettings = "special://masterprofile/advancedsettings.xml"
 
@@ -195,7 +197,7 @@ def advanced_settings(CurlTimeout=None):
     if CurlTimeout is None:
         CurlTimeout = utils.curltimeouts
 
-    Filepath = 'special://profile/advancedsettings.xml'
+    Filepath = AdvancedSettingsPath
     FileData = utils.readFileString(Filepath)
     Changed = not FileData
     SectionMain = get_Section(
@@ -300,6 +302,65 @@ def advanced_settings(CurlTimeout=None):
     return Changed
 
 
+def _read_config(path, name):
+    parser = ElementTree.XMLParser(target=ElementTree.TreeBuilder(insert_comments=True, insert_pis=True))
+    tree = ElementTree.parse(path, parser=parser)
+    if tree.getroot().tag != name:
+        raise ValueError(f"Unexpected root in {path}")
+    return tree
+
+
+def _restore_artwork_limits(root):
+    changed = False
+    for name, limit in ArtworkLimits.items():
+        for entry in root.findall(f"{name}[@emby-gen-previous]"):
+            previous = entry.attrib.pop("emby-gen-previous")
+            changed = True
+            # A later manual edit takes precedence over the saved value.
+            if (entry.text or "").strip() == str(limit):
+                if previous == "absent":
+                    root.remove(entry)
+                else:
+                    entry.text = previous
+    return changed
+
+
+def artwork_settings(enabled):
+    """Update the current profile and report whether Kodi needs a restart."""
+    path = Path(xbmcvfs.translatePath(AdvancedSettingsPath))
+    if not path.is_file():
+        if not enabled:
+            return False
+        path = Path(xbmcvfs.translatePath("special://masterprofile/advancedsettings.xml"))
+
+    root = _read_config(path, "advancedsettings").getroot() if path.is_file() else ElementTree.Element("advancedsettings")
+    if enabled:
+        system = utils.readFileString("special://xbmc/system/advancedsettings.xml")
+        defaults = ElementTree.fromstring(system) if system else ElementTree.Element("advancedsettings")
+        changed = False
+        for name, limit in ArtworkLimits.items():
+            entry = root.find(name)
+            current = root.findtext(name) or defaults.findtext(name) or "0"
+            if int(current) >= limit:
+                continue
+
+            # Kodi reads the element text. Keep its original value in the same
+            # atomic write, without a separate backup of the user's profile.
+            if entry is None:
+                entry = ElementTree.SubElement(root, name, {"emby-gen-previous": "absent"})
+                entry.tail = "\n"
+            else:
+                entry.set("emby-gen-previous", entry.text or "")
+            entry.text = str(limit)
+            changed = True
+    else:
+        changed = _restore_artwork_limits(root)
+
+    if changed:
+        utils.writeFileAtomic(AdvancedSettingsPath, ElementTree.tostring(root, encoding="utf-8", xml_declaration=True))
+    return changed
+
+
 def reset_configuration():
     sources = {
         "files": ("kodi.emby.tv", "http://kodi.emby.tv"),
@@ -323,11 +384,8 @@ def reset_configuration():
         if not path.is_file():
             continue
 
-        parser = ElementTree.XMLParser(target=ElementTree.TreeBuilder(insert_comments=True, insert_pis=True))
-        tree = ElementTree.parse(path, parser=parser)
+        tree = _read_config(path, name)
         root = tree.getroot()
-        if root.tag != name:
-            raise ValueError(f"Unexpected root in {path}")
 
         changed_sections = set()
         if name == "sources":
@@ -338,6 +396,8 @@ def reset_configuration():
                             parent.remove(source)
                             changed_sections.add(parent)
         else:
+            if _restore_artwork_limits(root):
+                changed_sections.add(root)
             for key, value in rules.items():
                 section, tag = key.rsplit("/", 1)
                 for parent in root.findall(section):

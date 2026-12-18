@@ -841,8 +841,8 @@ msgid "Timeouts and workers"
 msgstr "超时与线程"
 
 msgctxt "#33911"
-msgid "Lists"
-msgstr "列表"
+msgid "Lists and artwork"
+msgstr "列表与图片"
 
 msgctxt "#33912"
 msgid "Maintenance tools"
@@ -911,3 +911,39 @@ msgstr "Kodi 音乐数据库"
 msgctxt "#33928"
 msgid "Emby database"
 msgstr "Emby 数据库"
+
+msgctxt "#33929"
+msgid "4K artwork"
+msgstr "4K 高清图片"
+
+msgctxt "#33930"
+msgid "Request backdrops up to 3840 × 2160 and posters up to 960 × 1440. This uses more data, memory and storage. Changing Kodi’s image cache limits requires a restart."
+msgstr "背景图最高 3840×2160，海报最高 960×1440。开启后会增加流量、内存和存储占用。调整 Kodi 图片缓存上限后需要重启。"
+
+msgctxt "#33931"
+msgid "Enable 4K artwork? Kodi will restart if it needs to raise the image cache limits for all sources."
+msgstr "开启 4K 高清图片？如需提高全局图片缓存分辨率上限，Kodi 将重启。"
+
+msgctxt "#33932"
+msgid "Disable 4K artwork? Kodi will restart if it needs to restore the previous image cache limits."
+msgstr "关闭 4K 高清图片？如需恢复原来的图片缓存分辨率上限，Kodi 将重启。"
+
+msgctxt "#33933"
+msgid "Automatic cleanup failed. Use Clear Kodi image cache under Maintenance."
+msgstr "自动清理失败，请在「维护」中手动清除 Kodi 图片缓存。"
+
+msgctxt "#33934"
+msgid "Clearing removes all cached Kodi images, including non-Emby images. Otherwise, existing images keep their current resolution."
+msgstr "清理会清除整个 Kodi 图片缓存，包括非 Emby 图片。仅应用时，已缓存的图片保留原分辨率。"
+
+msgctxt "#33935"
+msgid "Apply and clear"
+msgstr "应用并清理"
+
+msgctxt "#33936"
+msgid "Apply only"
+msgstr "仅应用"
+
+msgctxt "#33937"
+msgid "Could not update advancedsettings.xml. The previous artwork setting is still in use."
+msgstr "无法更新 advancedsettings.xml，已保留原来的图片设置。"

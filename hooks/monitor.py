@@ -354,15 +354,9 @@ def settingschanged():
             if xmls.advanced_settings():
                 RestartKodi = True
 
-
-        # Restart Kodi
-        if RestartKodi and not QuitKodi:
-            utils.clear_SyncPause()
-            webservice.close()
-            EmbyServer_DisconnectAll()
-            utils.restart_kodi()
-            return
-
+        if utils.ActiveArtwork4K != utils.Artwork4K:
+            if pluginmenu.change_artwork_resolution(RestartKodi or QuitKodi):
+                RestartKodi = True
 
         # Toggle Favorites
         if SyncFavoritesPreviousValue != utils.SyncFavorites:
@@ -386,6 +380,14 @@ def settingschanged():
 
         if QuitKodi:
             xbmc.executebuiltin('Quit')
+            return
+
+        # Apply other settings saved in the same dialog before restarting.
+        if RestartKodi:
+            utils.clear_SyncPause()
+            webservice.close()
+            EmbyServer_DisconnectAll()
+            utils.restart_kodi()
             return
 
 def ServersConnect():
@@ -501,6 +503,7 @@ def StartUp():
         utils.restart_kodi()
     else:  # Regular start
         FullShutdown = True
+        pluginmenu.clear_pending_image_cache()
         utils.start_thread(utils.RunSyncJobsAsync, ())
         utils.start_thread(VideoLibrary_OnUpdate, ())
         utils.start_thread(favorites.monitor_Favorites, ())

@@ -13,6 +13,17 @@ PROFILES = {
     "studio": (640, 360, "png"),
     "chapter": (640, 360, "jpg"),
 }
+# Only the request dimensions change. Keep the same profiles and file extensions
+# in Kodi's library so existing artwork URLs work with either setting.
+SIZES_4K = {
+    "poster": (960, 1440),
+    "person": (360, 540),
+    "square": (1440, 1440),
+    "landscape": (1920, 1080),
+    "backdrop": (3840, 2160),
+    "logo": (1600, 640),
+    "disc": (1080, 1080),
+}
 IMAGE_TYPES = {"p": "Primary", "l": "Logo", "d": "Disc", "t": "Thumb", "B": "Backdrop", "c": "Chapter"}
 SOURCE_CODES = {
     "Primary": "p", "SeriesPrimary": "p", "AlbumPrimary": "p",
@@ -47,8 +58,10 @@ def profile_for(ItemType, ImageType):
     return "poster"
 
 
-def image_params(Profile, ImageTag):
+def image_params(Profile, ImageTag, Artwork4K=False):
     Width, Height, Format = PROFILES[Profile]
+    if Artwork4K and Profile in SIZES_4K:
+        Width, Height = SIZES_4K[Profile]
     Params = {"MaxWidth": Width, "MaxHeight": Height, "Quality": QUALITY,
               "Format": Format, "EnableImageEnhancers": False}
     if ImageTag and ImageTag != "noimage":
