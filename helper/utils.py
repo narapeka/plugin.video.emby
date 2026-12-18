@@ -761,7 +761,7 @@ def writeFileAtomic(Path, Data):
         with tempfile.NamedTemporaryFile(dir=Directory, prefix=".emby-", suffix=".tmp", delete=False) as File:
             Temporary = File.name
             if File.write(Data) != len(Data):
-                raise OSError("Incomplete playlist write")
+                raise OSError("Incomplete file write")
             File.flush()
             os.fsync(File.fileno())
         os.replace(Temporary, Filename)
@@ -1122,6 +1122,7 @@ def nodesreset():
     delete_nodes()
 
     for EmbyServer in list(EmbyServers.values()):
+        EmbyServer.Views.update_views()
         EmbyServer.Views.update_nodes()
 
     Dialog.notification(heading=addon_name, icon=icon, message=Translate(33672), sound=False, time=displayMessage)

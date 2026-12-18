@@ -1,6 +1,6 @@
 # Emby for Kodi Next Gen 定制版
 
-`x12.5.4.4` 基于 [官方 12.5.4](https://github.com/MediaBrowser/plugin.video.emby/tree/3bba0989bf6c66f1a66de30a631847807d7174d6)，可在 **普通 Kodi 和 CoreELEC** 上独立使用。日常浏览使用 **Kodi 原生资料库**，观看进度、已看状态和收藏与 Emby 双向同步。
+`x12.5.4.5` 基于 [官方 12.5.4](https://github.com/MediaBrowser/plugin.video.emby/tree/3bba0989bf6c66f1a66de30a631847807d7174d6)，可在 **普通 Kodi 和 CoreELEC** 上独立使用。日常浏览使用 **Kodi 原生资料库**，观看进度、已看状态和收藏与 Emby 双向同步。
 
 ## 相比官方 12.5.4 的通用变更
 
@@ -44,6 +44,7 @@
 
 ### 进度与资料库
 
+- **媒体库改名后保留已有 Kodi 标签和节点路径**。电影和电视剧库显示 Emby 的新名称，更新已有同步时继续使用原标签。修复或重新添加媒体库时按新名称建立标签。
 - **跨库续播跟随本机播放的电影副本**，按同一服务器、同一用户和有效 TMDb ID 匹配。换库试播后，停播点达到 Kodi 续播门槛才切换副本。
 - **「分库独立进度」默认关闭**。仅在所有已连接的 Emby 服务器均启用此功能时开启。确认并重开 Kodi 后，各库分别同步，已有书签保留。
 - **续播时长按版本取值**，时长未知时保留书签已有时长，后续同步可补齐。导入 Emby 断点时回退 10 秒。
@@ -136,7 +137,7 @@ Gen 在 `Player.OnAVStart` 登记播放会话。
 | 能力 | 接入方式 |
 | --- | --- |
 | **原生选版菜单** | 客户端在 Home 窗口设置 `GenEpisodeVersions=true` 后，Gen 隐藏自己的剧集选版右键菜单。 |
-| **媒体库排序** | 电影和电视剧库节点的 `index.xml` 用 `embyvieworder` 记录从 1 开始的顺序。Gen 更新节点后通过 `NotifyAll` 发送 `OnLibraryViewOrderUpdated`。 |
+| **同步媒体库清单** | `special://profile/library/emby_libraries_<ServerId>.xml` 按服务器列出当前用户可见且已同步的电影和电视剧库，包含类型、显示名、实际 Kodi 标签、封面地址和从 1 开始的排序。清单变化时通过 `NotifyAll` 发送 `OnMediaLibrariesUpdated`，替代原来的 `OnLibraryViewOrderUpdated`。原生节点仍提供 `index.xml` 和 `all.xml`。 |
 | **批量外挂字幕** | 若播放器提供 `xbmc.Player.addExternalSubtitles(playingFile, files, preferred, saved, visible)`，Gen 在剧集起播后一次提交所选片源的外挂字幕。 |
 | **片头片尾分工** | 客户端在 `Player.OnAVStart` 携带 `episodeSkipPlaybackId`，并将 Home 属性 `EpisodeSkip.ExternalHandling` 设为 `播放ID:intro,credits`。只列出客户端接管的片段，其余交给 Gen。 |
 
