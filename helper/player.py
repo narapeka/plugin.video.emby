@@ -76,6 +76,10 @@ def PlayerCommands():
             if Commands == "QUIT":
                 return
 
+            if Commands[0] == "barrier":
+                Commands[1].set()
+                continue
+
             PlayerBusyDelay = 5
 
             if Commands[0] == "seek": # {'item': {'id': 33874, 'type': 'episode'}, 'player': {'playerid': 1, 'seekoffset': {'hours': 0, 'milliseconds': 177, 'minutes': 41, 'seconds': 56}, 'speed': 1, 'time': {'hours': 0, 'milliseconds': 550, 'minutes': 47, 'seconds': 3}}}
@@ -568,7 +572,6 @@ def stop_playback(PlaybackEnded):
 
     if PlayingItemLocal.get("EmbySessionStarted"):
         cache.update_userdata_Kodi(str(PlayingItemLocal["EmbySessionData"]['ItemId']), PlayingItemLocal["EmbyServer"].ServerData['ServerId'], KodiPositionSeconds, utils.currenttime(), PlaybackEnded, PlayingItemLocal["EmbySessionData"]['RunTimeTicks'] / 10000000.0, None)
-        utils.ItemSkipUpdate.append(str(PlayingItemLocal["EmbySessionData"]['ItemId'])) # Skip Emby progress updates as Kodi keeps track
         PlayingItemLocal["EmbyServer"].API.session_stop(PlayingItemLocal["EmbySessionData"])
     else:
         httpcache.delete(PlayingItemLocal["EmbySessionData"]["PlaySessionId"])
@@ -1082,7 +1085,6 @@ def start_EmbyPlayback():
     if IsVideo and (SessionData['RunTimeTicks'] <= 0 or SessionData['PositionTicks'] <= 0):
         return
 
-    utils.ItemSkipUpdate.append(str(SessionData['ItemId']))
     PlaylistEmby[playerops.PlayerId] = PlayingItem["EmbyServer"].API.session_playing(SessionData, PlaylistKodi[playerops.PlayerId], PlaylistEmby[playerops.PlayerId], playerops.PlaylistsPosition[playerops.PlayerId], ReportProgress=IsVideo)
     PlayingItem["EmbySessionStarted"] = True
     TrackerPaused = False

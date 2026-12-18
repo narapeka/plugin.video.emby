@@ -42,7 +42,6 @@ FilesizeSuffixes = ('B', 'KB', 'MB', 'GB', 'TB')
 EmbyServers = {}
 EmbyServersBan = set()
 EmbyServerIds = []
-ItemSkipUpdate = []
 MinimumVersion = "12.5.0"
 EmbyServerVersionResync = "4.9.0.25"
 device_name = "Kodi"
