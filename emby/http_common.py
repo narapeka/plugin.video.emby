@@ -2,6 +2,7 @@ import select
 import socket
 import ssl
 import threading
+from time import monotonic
 import xbmc
 
 from helper import utils
@@ -15,6 +16,7 @@ class HTTPCommon:
         self.WebsocketRunning = WebsocketRunning
         self.WebsocketMessageQueue = WebsocketMessageQueue
         self.PingRunning = False
+        self.NextListenerRestart = 0
         self.Connection = {}
         self.AddrInfo = {}
         self.AddrInfoLock = threading.Lock()
@@ -55,6 +57,20 @@ class HTTPCommon:
 
                 with utils.SafeLock(self.HTTPThreadsRunningCondition):
                     self.HTTPThreadsRunningCondition.notify_all()
+
+    def recover_websocket(self):
+        # Ordinary socket disconnects are retried inside the listener. Only
+        # restart a terminated listener, without touching HTTP or playback.
+        if monotonic() < self.NextListenerRestart or not self.HTTP.Connecting.acquire(blocking=False):
+            return
+        try:
+            if (self.HTTP.Running and not self.WebSocket.ThreadRunning and self.WebsocketRunning[0]
+                    and utils.websocketenabled and not utils.SystemShutdown and not utils.SyncPause.get('kodi_sleep')):
+                self.NextListenerRestart = monotonic() + 30
+                xbmc.log("EMBY.emby.http_common: Restarting WebSocket listener", xbmc.LOGWARNING)
+                self.WebSocket.start()
+        finally:
+            self.HTTP.Connecting.release()
 
     def stop(self):
         self.WebsocketMessageQueue.put("QUIT")

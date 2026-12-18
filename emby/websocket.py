@@ -182,8 +182,7 @@ class WebSocket:
                     return
                 Connection["Socket"].settimeout(3)
             self.Buffer = Payload
-            if ConnectedBefore:
-                self.Common.WebsocketMessageQueue.put("RECONNECTED")
+            self.Common.WebsocketMessageQueue.put("RECONNECTED" if ConnectedBefore else "CONNECTED")
             ConnectedBefore = True
             LastReceived = LastPing = time.monotonic()
             ConnectionClosed = False

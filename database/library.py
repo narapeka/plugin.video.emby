@@ -33,6 +33,11 @@ class Library:
         self.SeriesRegionsChanged = False
         self.MovieResumeSession = None
         self.LockKodiStartSync = threading.Lock()
+        self.Recovery = None
+        self.BackgroundRecovery = None
+        self.UserDataLock = threading.Lock()
+        self.StartupLiveData = None
+        self.StartupLocalPlayback = set()
         self.StartupProgressThread = None
         self.LockDBRWOpen = threading.Lock()
         self.DatabaseInitCondition = threading.Condition(threading.Lock())
@@ -70,7 +75,7 @@ class Library:
             while self.Worker_is_paused(WorkerId) or (IdleOnly and not series_regions.is_idle()):
                 utils.SyncPauseCondition.wait(timeout=0.1)
 
-                if utils.SystemShutdown or not self.SettingsLoaded:
+                if utils.SystemShutdown or not self.SettingsLoaded or self.recovery_stopped():
                     return False
 
         return self.SettingsLoaded and not utils.SystemShutdown
@@ -89,10 +94,9 @@ class Library:
 
     def close_Worker(self, WorkerId, RefreshVideo, RefreshAudio, SQLs, *, ShowCompletion=False):
         self.close_EmbyDBRW(WorkerId, SQLs)
-        if self.SeriesRegionsChanged and WorkerId in (self.UpdateId, self.LibraryAddId):
+        if self.SeriesRegionsChanged and WorkerId in (self.UpdateId, self.LibraryAddId) and not self.LockKodiStartSync.locked():
             self.SeriesRegionsChanged = False
-            if not self.LockKodiStartSync.locked():
-                self.SeriesRegions.schedule()
+            self.SeriesRegions.schedule()
         if ShowCompletion:
             self.update_worker_progress(WorkerId, 100, utils.Translate(33925), "")
         utils.close_ProgressBar(WorkerId)
@@ -308,6 +312,16 @@ class Library:
         xbmc.log(f"EMBY.database.library: Movie TMDB migration: backfilled {len(Updates)} of {len(Mappings)} mappings", xbmc.LOGINFO)
 
     def on_playback_report(self, Handler, Data, Accepted=False):
+        # A local bookmark is saved by Kodi. Its echo may be filtered, or it
+        # may never arrive. Invalidate playback fields read by an ongoing scan.
+        if not Accepted and Data.get('ItemId') and self.StartupLiveData is not None:
+            Key = str(Data['ItemId'])
+            with utils.SafeLock(self.UserDataLock):
+                if self.StartupLiveData is not None:
+                    self.StartupLocalPlayback.add(Key)
+                    if Key in self.StartupLiveData:
+                        self.StartupLiveData[Key] = self.without_playstate(self.StartupLiveData[Key])
+
         if not utils.MovieResumeOwnerEnabled:
             return
 
@@ -476,7 +490,9 @@ class Library:
         Libraries.extend(DeferredLibraries)
         Queries.extend(DeferredQueries)
 
-        with closing(self.API.get_Changes(Queries)) as Changes:
+        Stream = (self.API.get_Changes(Queries, Cancel=self.recovery_interrupted)
+                  if self.BackgroundRecovery else self.API.get_Changes(Queries))
+        with closing(Stream) as Changes:
             for (LibraryId, LibraryName, MediaTypes), (_, Items) in zip(Libraries, Changes):
                 if len(MediaTypes) == 1:
                     yield (LibraryId, LibraryName, MediaTypes[0], Items)
@@ -535,13 +551,26 @@ class Library:
         return True
 
     def queue_startup_changes(self, LastContentSync, DeletionSyncComplete=True, *, WaitRemovals=None):
+        # KodiStartSync serializes scans, but live updates can commit and leave
+        # the queue while pages are still in flight. Never lock across network I/O.
+        with utils.SafeLock(self.UserDataLock):
+            self.StartupLiveData = {}
+        try:
+            return self._queue_startup_changes(LastContentSync, DeletionSyncComplete, WaitRemovals)
+        finally:
+            with utils.SafeLock(self.UserDataLock):
+                self.StartupLiveData = None
+                self.StartupLocalPlayback.clear()
+
+    def _queue_startup_changes(self, LastContentSync, DeletionSyncComplete, WaitRemovals):
+        Recovery = self.Recovery
         UpdateItems = []
         UserDataItems = []
         Candidates = {}
 
         with closing(self.get_startup_changes(LastContentSync)) as Changes:
             for Index, (LibraryId, _, EmbyType, Items) in enumerate(Changes, 1):
-                if utils.SystemShutdown:
+                if utils.SystemShutdown or (Recovery and Recovery.stopped):
                     return False
 
                 LibraryName = self.Views.ViewItems.get(LibraryId, ("",))[0]
@@ -574,6 +603,8 @@ class Library:
 
         if WaitRemovals is not None:
             DeletionSyncComplete = WaitRemovals()
+        if (Recovery and Recovery.stopped) or (self.BackgroundRecovery and self.recovery_interrupted()):
+            return False
         UserDataOnly = self.get_startup_userdata_only(Candidates, DeletionSyncComplete)
         Details = [Row for Row in dict.fromkeys(UpdateItems) if Row not in UserDataOnly]
         UserDataItems = list(dict.fromkeys(UserDataItems))
@@ -581,20 +612,48 @@ class Library:
         self.userdata(UserDataItems, False, False)
         return True
 
+    def recovery_ready(self):
+        return (self.SettingsLoaded and not self.JobBusy and not LockLowPriorityWorkers.locked()
+                and not self.LockDBRWOpen.locked() and not self.Worker_is_paused("RunSyncJobsAsync")
+                and not xbmc.getCondVisibility("Player.HasMedia"))
+
+    def recovery_interrupted(self):
+        return (utils.SystemShutdown or not utils.startsyncenabled or self.BackgroundRecovery.stopped
+                or utils.SyncPause.get('kodi_sleep') or utils.SyncPause.get('kodi_rw')
+                or utils.SyncPause.get(self.ServerBusyId) or xbmc.getCondVisibility("Player.HasMedia"))
+
+    def recovery_stopped(self):
+        return (self.BackgroundRecovery and self.BackgroundRecovery.stopped
+                and self.StartupProgressThread == threading.get_ident())
+
+    def schedule_regions(self, Background):
+        if not Background or self.SeriesRegionsChanged:
+            self.SeriesRegionsChanged = False
+            self.SeriesRegions.schedule()
+
     @series_regions.pause_during_sync()
-    def KodiStartSync(self, Firstrun):  # Threaded by caller -> emby.py
+    def KodiStartSync(self, Firstrun, Recovery=None, Background=False):
         with ExitStack() as Startup:
-            Startup.callback(self.SeriesRegions.schedule)
+            Startup.callback(self.schedule_regions, Background)
             Startup.callback(utils.unset_SyncLock)
             Startup.enter_context(utils.SafeLock(self.LockKodiStartSync))
+            if Recovery and not Recovery.begin():
+                return False
+            RetryDeletions = Background and Recovery.deletions_only
             if not utils.startsyncenabled or utils.SystemShutdown:
                 return
+            if Background:
+                self.BackgroundRecovery = Recovery
+                Startup.callback(setattr, self, 'BackgroundRecovery', None)
+                if self.recovery_interrupted():
+                    return False
 
             # Verify time sync
             _, UnixTime = utils.currenttime_kodi_format_and_unixtime()
 
             if UnixTime < 946684800: # 01-01-2000
-                utils.Dialog.notification(heading=utils.addon_name, message=utils.Translate(33751), icon=utils.icon, time=60000, sound=True)
+                if not Background:
+                    utils.Dialog.notification(heading=utils.addon_name, message=utils.Translate(33751), icon=utils.icon, time=60000, sound=True)
                 return
 
             NewSyncData = utils.currenttime()
@@ -603,7 +662,7 @@ class Library:
                 while not self.SettingsLoaded:
                     self.SettingsLoadedCondition.wait(timeout=0.1)
 
-                    if utils.SystemShutdown:
+                    if utils.SystemShutdown or (Recovery and Recovery.stopped):
 
                         return
 
@@ -613,11 +672,13 @@ class Library:
                     self.FirstSyncPending = True
 
             embydb = dbio.DBOpenRO(self.ServerData['ServerId'], self.KodiStartSyncId)
-            LastDeletionSync = embydb.get_LastIncrementalSync()
-            LastContentSync = embydb.get_LastIncrementalSyncStart() or LastDeletionSync
-            dbio.DBCloseRO(self.ServerData['ServerId'], self.KodiStartSyncId)
+            try:
+                LastDeletionSync = embydb.get_LastIncrementalSync()
+                LastContentSync = embydb.get_LastIncrementalSyncStart() or LastDeletionSync
+            finally:
+                dbio.DBCloseRO(self.ServerData['ServerId'], self.KodiStartSyncId)
 
-            if utils.SystemShutdown:
+            if utils.SystemShutdown or (Recovery and Recovery.stopped):
                 return
 
             DeletionSyncComplete = True
@@ -632,18 +693,28 @@ class Library:
                         self.UserDataId: (50, 62), self.RemoveId: (62, 70), self.UpdateId: (70, 95),
                         self.LibraryRemoveId: (95, 97), self.LibraryAddId: (97, 99),
                     }
-                    utils.create_ProgressBar(self.KodiStartSyncId, utils.Translate(33199),
-                                             utils.Translate(33445), Delay=0.5)
+                    if not Background:
+                        utils.create_ProgressBar(self.KodiStartSyncId, utils.Translate(33199),
+                                                 utils.Translate(33445), Delay=0.5)
                     utils.update_SyncPause(self.ServerStartSyncId, True)
                     xbmc.log(f"EMBY.database.library: Startup sync checkpoints: content={LastContentSync} / deletion={LastDeletionSync}", xbmc.LOGDEBUG)
                     try:
-                        if getattr(self.queue_startup_changes, "__func__", None) is type(self).queue_startup_changes:
+                        if Background:
+                            DeletionSyncComplete = self.queue_startup_removals(LastDeletionSync, Abort=self.recovery_interrupted)
+                            if self.recovery_interrupted():
+                                return False
+                            if not RetryDeletions and not self.queue_startup_changes(LastContentSync, DeletionSyncComplete):
+                                return False
+                        elif getattr(self.queue_startup_changes, "__func__", None) is type(self).queue_startup_changes:
                             CancelRemovals = threading.Event()
                             RemovalResult = [False, None]
+                            def abort_removals():
+                                return CancelRemovals.is_set() or bool(Recovery and Recovery.stopped)
+
                             def run_removals():
                                 try:
                                     if getattr(self.queue_startup_removals, "__func__", None) is type(self).queue_startup_removals:
-                                        RemovalResult[0] = self.queue_startup_removals(LastDeletionSync, Abort=CancelRemovals.is_set)
+                                        RemovalResult[0] = self.queue_startup_removals(LastDeletionSync, Abort=abort_removals)
                                     else:
                                         RemovalResult[0] = self.queue_startup_removals(LastDeletionSync)
                                 except Exception as RemovalError:
@@ -668,6 +739,8 @@ class Library:
                             if not self.queue_startup_changes(LastContentSync, DeletionSyncComplete):
                                 return
                     except Exception as Error:
+                        if Background and self.recovery_interrupted():
+                            return False
                         xbmc.log(f"EMBY.database.library: Startup change discovery failed; checkpoint retained: {Error}", xbmc.LOGERROR)
                         return
                     finally:
@@ -676,18 +749,27 @@ class Library:
                     utils.update_ProgressBar(self.KodiStartSyncId, 50, utils.Translate(33199),
                                              utils.Translate(33178))
 
-                if utils.SystemShutdown or self.RunJobs(False, True) is False:
+                if (Recovery and Recovery.stopped) or (Background and self.recovery_interrupted()):
+                    return False
+                if utils.SystemShutdown or self.RunJobs(False, True) is False or (Recovery and Recovery.stopped):
                     return
 
-                if DeletionSyncComplete:
+                if RetryDeletions:
+                    if DeletionSyncComplete:
+                        self.set_syncdate(LastContentSync, NewSyncData)
+                elif DeletionSyncComplete:
                     self.set_syncdate(NewSyncData)
                 else:
                     self.set_syncdate(NewSyncData, LastDeletionSync)
+                    if Recovery:
+                        Recovery.retry_deletions()
                 self.finish_first_sync()
+                return DeletionSyncComplete
             finally:
                 if LastContentSync:
                     self.StartupProgressThread = None
-                    utils.close_ProgressBar(self.KodiStartSyncId)
+                    if not Background:
+                        utils.close_ProgressBar(self.KodiStartSyncId)
 
     def finish_first_sync(self):
         with utils.SafeLock(self.FirstSyncLock):
@@ -742,6 +824,9 @@ class Library:
 
                             if ReleaseCounter % 50 == 0:
                                 xbmc.sleep(0) # release GIL
+                                if (self.BackgroundRecovery and self.StartupProgressThread == threading.get_ident()
+                                        and self.recovery_interrupted()):
+                                    return False
 
                             Item = marshal.loads(Item)
 
@@ -1453,7 +1538,7 @@ class Library:
                             self.LockDBRWOpen.release()
                 with utils.SafeLock(utils.SyncPauseCondition):
                     while self.Worker_is_paused(WorkerId):
-                        if utils.SystemShutdown:
+                        if utils.SystemShutdown or self.recovery_stopped():
                             utils.close_ProgressBar(WorkerId)
                             return False
                         utils.SyncPauseCondition.wait(timeout=0.1)
@@ -1824,6 +1909,24 @@ class Library:
             return round(Position * 100 / Percentage)
         return None
 
+    @staticmethod
+    def without_playstate(Item):
+        return (Item[0], Item[1], None, None, Item[4], None, None, None, *Item[8:])
+
+    @staticmethod
+    def merge_userdata(Older, Newer):
+        # A favorite-only update must not replace playback data. Zero and False
+        # are explicit changes. Keep positions paired with their own percentages.
+        Id, Type, Position, Count, Favorite, Played, Date, Percent, Unplayed, *Runtime = Newer
+        return (Id, Type or Older[1], Position if Position is not None else Older[2],
+                Count if Count is not None or Played is not None else Older[3],
+                Favorite if Favorite is not None else Older[4],
+                Played if Played is not None or Count is not None else Older[5],
+                Date if Date is not None else Older[6],
+                Percent if Position is not None else Older[7],
+                Unplayed if Unplayed is not None else Older[8],
+                Runtime[0] if Runtime and Runtime[0] else (Older[9] if len(Older) > 9 else None))
+
     def userdata(self, Items, IncrementalSync, ProcessUpdates=True):  # threaded by caller -> websocket via monitor
 
         # WebSocket events omit the type; the worker resolves it from the local mapping.
@@ -1843,7 +1946,21 @@ class Library:
                 if Runtimes:
                     EmbyDB.add_UserdataRuntimes(Runtimes)
 
-            self.write_EmbyDB("userdata", SaveUserdata)
+            with utils.SafeLock(self.UserDataLock):
+                Live = self.StartupLiveData
+                if not IncrementalSync and (Live or self.StartupLocalPlayback):
+                    Merged = []
+                    for Item in Items:
+                        Key = str(Item[0])
+                        if Key in self.StartupLocalPlayback:
+                            Item = self.without_playstate(Item)
+                        Merged.append(self.merge_userdata(Item, Live[Key]) if Key in Live else Item)
+                    Items = Merged
+                self.write_EmbyDB("userdata", SaveUserdata)
+                if Live is not None and IncrementalSync:
+                    for Item in Items:
+                        Key = str(Item[0])
+                        Live[Key] = self.merge_userdata(Live[Key], Item) if Key in Live else Item
 
             if ProcessUpdates:
                 self.worker_userdata(IncrementalSync)
@@ -1871,6 +1988,8 @@ class Library:
     # Add item_id to removed queue
 
     def Worker_is_paused(self, WorkerId):
+        if self.BackgroundRecovery and self.StartupProgressThread == threading.get_ident() and xbmc.getCondVisibility("Player.HasMedia"):
+            return True
         if WorkerId == "RunSyncJobsAsync" and self.LockKodiStartSync.locked():
             return True
 

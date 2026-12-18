@@ -9,6 +9,7 @@ import xbmcvfs
 import xbmc
 from dialogs import serverconnect, usersconnect, loginconnect, loginmanual, servermanual
 from helper import utils, pluginmenu, queue
+from helper.recovery import SyncRecovery
 from database import library
 from hooks import websocket
 from . import views, api, http_common
@@ -25,6 +26,7 @@ class EmbyServer:
         self.Firstrun = not bool(self.ServerSettings)
         self.ServerData = {'AccessToken': "", 'UserId': "", 'UserName': "", 'UserImageUrl': "", 'ServerName': "", 'ServerId': "", 'ServerUrl': "", 'EmbyConnectExchangeToken': "", 'EmbyConnectUserId': "", 'EmbyConnectUserName': "", 'EmbyConnectAccessToken': "", 'ManualAddress': "", 'RemoteAddress': "", 'LocalAddress': "" ,'AdditionalUsers': {}, "DeviceId": "", "ServerVersion": "", "ServerRemoved": False}
         self.ServerReconnectLock = threading.Lock()
+        self.WakePending = False
         self.LibrarySynced = []
         self.LibrarySyncedKodiDBs = {}
         self.LibrarySyncedNames = {}
@@ -42,8 +44,83 @@ class EmbyServer:
         self.Online = False
 
     def ServerReconnect(self, ShowMsg=False):
-        if not self.Firstrun and not self.ServerData['ServerRemoved'] and not self.ServerReconnectLock.locked():
+        if (not utils.SystemShutdown and not utils.SyncPause.get('kodi_sleep') and not self.Firstrun
+                and not self.ServerData['ServerRemoved'] and not self.ServerReconnectLock.locked()):
             utils.start_thread(self.worker_ServerReconnect, (ShowMsg,))
+
+    def resume(self):
+        if self.Firstrun or self.ServerData['ServerRemoved'] or utils.SystemShutdown:
+            return
+        if self.Online and not self.library.Recovery.stopped:
+            # Wake without a matching sleep. Keep an existing stream alive.
+            self.library.Recovery.request()
+        else:
+            # A reconnect may already own the lock. Keep the wake request
+            # until a connection is actually published.
+            self.WakePending = True
+            self.ServerReconnect(False)
+
+    def check_recovery(self, RecoveryLock, Busy):
+        if (utils.SystemShutdown or utils.SyncPause.get('kodi_sleep') or self.ServerData['ServerRemoved']
+                or self.Firstrun or self.ServerReconnectLock.locked()):
+            return
+        if not self.Online or self.library.Recovery.stopped:
+            if self.WakePending:
+                self.ServerReconnect(False)
+            return
+        if utils.websocketenabled and self.WebsocketRunning[0] and not self.http.WebSocket.ThreadRunning:
+            self.http.recover_websocket()
+        Recovery = self.library.Recovery
+        if (not Recovery.pending or not utils.startsyncenabled or Busy or not self.library.recovery_ready()
+                or not RecoveryLock.acquire(blocking=False)):
+            return
+        if not Recovery.claim():
+            RecoveryLock.release()
+            return
+        try:
+            utils.start_thread(self.sync_library, (Recovery, False, RecoveryLock))
+        except Exception:
+            Recovery.defer()
+            RecoveryLock.release()
+            raise
+
+    def sync_library(self, Recovery, Firstrun, RecoveryLock=None):
+        Success = False
+        try:
+            if utils.websocketenabled and utils.startsyncenabled and not Recovery.socket_ready.is_set():
+                # Only the sync worker waits. A slow first handshake will
+                # request a follow-up if its notification misses begin().
+                Recovery.socket_ready.wait(1)
+            if Recovery.stopped or Recovery is not self.library.Recovery or utils.SystemShutdown or self.ServerData['ServerRemoved']:
+                return
+            if RecoveryLock is not None and not self.library.recovery_ready():
+                Recovery.defer()
+                return
+            if Recovery.need_views and utils.startsyncenabled:
+                # Without any cached views a failed discovery looks like an
+                # empty library. Never checkpoint that as a completed scan.
+                Changed = self.Views.update_views()
+                if Changed is None:
+                    return
+                Recovery.need_views = False
+                if Changed:
+                    self.Views.update_nodes()
+            Success = self.library.KodiStartSync(Firstrun, Recovery, RecoveryLock is not None)
+            if RecoveryLock is not None and not Success and xbmc.getCondVisibility("Player.HasMedia"):
+                Recovery.defer()
+        except Exception as Error:
+            xbmc.log(f"EMBY.emby.emby: Incremental sync failed: {type(Error).__name__}", xbmc.LOGERROR)
+        finally:
+            try:
+                if Recovery.running and not Recovery.stopped:
+                    Delay = Recovery.finish(Success or not utils.startsyncenabled)
+                    if Delay and not utils.SystemShutdown:
+                        xbmc.log(f"EMBY.emby.emby: Sync incomplete for {self.ServerData['ServerId']}, retry in {Delay}s", xbmc.LOGWARNING)
+                    elif Success:
+                        xbmc.log(f"EMBY.emby.emby: Incremental sync complete for {self.ServerData['ServerId']}", xbmc.LOGDEBUG)
+            finally:
+                if RecoveryLock is not None:
+                    RecoveryLock.release()
 
     def worker_ServerReconnect(self, ShowMsg):
         if not self.ServerReconnectLock.acquire(blocking=False):
@@ -56,10 +133,10 @@ class EmbyServer:
             utils.update_SyncPause(ReconnectingId, True)
             utils.update_SyncPause(f"{self.ServerData['ServerId']}_server_busy", False)
 
-            while not self.ServerData.get('ServerRemoved', False):
+            while not self.ServerData.get('ServerRemoved', False) and not utils.SyncPause.get('kodi_sleep'):
                 self.stop()
 
-                if utils.sleep(1) or self.ServerData.get('ServerRemoved', False) or not self.ServerData['ServerUrl']:
+                if utils.sleep(1) or utils.SyncPause.get('kodi_sleep') or self.ServerData.get('ServerRemoved', False) or not self.ServerData['ServerUrl']:
                     break
 
                 Connected = self.ServerHandshake()
@@ -67,7 +144,7 @@ class EmbyServer:
                     break
 
                 if Connected:
-                    if self.start() is False:
+                    if self.start(Reconnecting=True) is False:
                         return
                     if OfflineNotified and utils.offlineMsg and not utils.SystemShutdown:
                         utils.Dialog.notification(heading=utils.addon_name, icon=utils.icon, message=f"{self.ServerData['ServerName']}: {utils.Translate(33915)}", time=utils.displayMessage, sound=False)
@@ -81,12 +158,15 @@ class EmbyServer:
             utils.update_SyncPause(ReconnectingId, False)
             self.ServerReconnectLock.release()
 
-    def start(self):
+    def start(self, *, Reconnecting=False):
         # Library was constructed before credentials supplied the server ID.
         StartingId = f"{self.ServerData['ServerId']}_server_starting"
         utils.update_SyncPause(StartingId, True)
         self.Online = False
         try:
+            # Discard the previous connection's commands before publishing
+            # playback readiness. Kodi can start playing while views are fetched.
+            self.http.Queues["ASYNC"].clear()
             # A bounded DB open attempt may expire while Kodi is still writing.
             # Retry initialization here so first login, startup and reconnect agree.
             while not utils.SystemShutdown and not self.ServerData.get('ServerRemoved', False):
@@ -108,13 +188,24 @@ class EmbyServer:
             else:
                 return False
 
-            if utils.SystemShutdown or self.ServerData.get('ServerRemoved', False):
+            if utils.SystemShutdown or utils.SyncPause.get('kodi_sleep') or self.ServerData.get('ServerRemoved', False):
                 return False
+            # Consume only the wake that led to this connection. A second
+            # sleep/wake can interrupt view discovery or session registration.
+            self.WakePending = False
+            Recovery = self.library.Recovery = SyncRecovery()
             self.Online = True
             with utils.SafeLock(utils.EmbyServerOnlineCondition):
                 utils.EmbyServerOnlineCondition.notify_all()
 
-            self.Views.update_views()
+            try:
+                ViewsAvailable = self.Views.update_views() is not None
+            except Exception as Error:
+                ViewsAvailable = False
+                xbmc.log(f"EMBY.emby.emby: View refresh failed: {type(Error).__name__}", xbmc.LOGWARNING)
+            Recovery.need_views = not self.Firstrun and not ViewsAvailable and not self.Views.ViewItems
+            if Recovery.stopped or utils.SystemShutdown or utils.SyncPause.get('kodi_sleep'):
+                return False
 
             if utils.websocketenabled and not self.WebsocketRunning[0]:
                 self.WebsocketMessageQueue.clear()
@@ -123,6 +214,8 @@ class EmbyServer:
             self.http.start()
             if getattr(self, "EmbySession", None):
                 self.API.post_capabilities()
+            if Recovery.stopped or utils.SystemShutdown or utils.SyncPause.get('kodi_sleep'):
+                return False
             for AdditionalUserId in self.ServerData.get('AdditionalUsers', ()):
                 Session = self.EmbySession[0]
                 if not any(User['UserId'] == AdditionalUserId for User in Session.get('AdditionalUsers', ())):
@@ -130,7 +223,10 @@ class EmbyServer:
             Firstrun = self.Firstrun
             self.Firstrun = False
             utils.update_SyncPause(StartingId, False)
-            utils.start_thread(self.library.KodiStartSync, (Firstrun,))
+            if Reconnecting and not Firstrun:
+                Recovery.defer()
+            else:
+                utils.start_thread(self.sync_library, (Recovery, Firstrun))
             self.Views.update_nodes()
             xbmc.log(f"EMBY.emby.emby: Connected to {self.ServerData['ServerName']}", xbmc.LOGINFO)
             return True
@@ -138,8 +234,10 @@ class EmbyServer:
             utils.update_SyncPause(StartingId, False)
 
     def stop(self):
+        if self.library.Recovery:
+            self.library.Recovery.stop()
 
-        if self.EmbySession and not self.ShutdownInProgress:
+        if (self.EmbySession or self.Online) and not self.ShutdownInProgress:
             self.ShutdownInProgress = True
             utils.update_SyncPause(f"{self.ServerData['ServerId']}_server_starting", True)
             utils.update_SyncPause(f"{self.ServerData['ServerId']}_server_busy", False)

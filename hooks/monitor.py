@@ -1,5 +1,6 @@
 import json
 import threading
+from time import monotonic
 import xbmcvfs
 import xbmc
 import xbmcgui
@@ -14,6 +15,8 @@ syncEmbyLock = threading.Lock()
 SettingsChangedEvent = threading.Event()
 SystemEventsQueue = queue.Queue()
 SystemScansQueue = queue.Queue()
+SleepToken = None
+RecoveryLock = threading.Lock()
 
 class monitor(xbmc.Monitor):
     def onNotification(self, _sender, method, data):
@@ -100,6 +103,8 @@ def SystemScans():
                 utils.unset_SyncLock()
 
 def SystemEvents():
+    global SleepToken
+    LastResume = None
 
     while True:
         SystemEvent = SystemEventsQueue.get()
@@ -107,17 +112,39 @@ def SystemEvents():
         if SystemEvent == "QUIT":
             return
 
-        if SystemEvent[0] == 'System.OnWake':
-            webservice.start()
-
+        if SystemEvent[0] in ('System.OnWake', 'resume_if_asleep'):
+            if utils.SystemShutdown:
+                continue
+            if SystemEvent[0] == 'resume_if_asleep' and SystemEvent[1] is not SleepToken:
+                continue
+            # A native wake can arrive just after the fallback for the same sleep.
+            if SleepToken is None and LastResume is not None and monotonic() - LastResume < 30:
+                continue
+            LastResume = monotonic()
+            SleepToken = None
+            utils.update_SyncPause('kodi_sleep', False)
+            xbmc.log(f"EMBY.hooks.monitor: Resuming ({SystemEvent[0]})", xbmc.LOGINFO)
+            try:
+                webservice.start()
+            except Exception as Error:
+                xbmc.log(f"EMBY.hooks.monitor: Cannot restart web service: {type(Error).__name__}", xbmc.LOGERROR)
             for EmbyServer in list(utils.EmbyServers.values()):
-                EmbyServer.ServerReconnect(False)
-
-            utils.update_SyncPause('kodi_sleep',  False)
+                try:
+                    EmbyServer.resume()
+                except Exception as Error:
+                    xbmc.log(f"EMBY.hooks.monitor: Cannot resume server: {type(Error).__name__}", xbmc.LOGERROR)
         elif SystemEvent[0] == 'System.OnSleep':
+            if SleepToken is not None or utils.SystemShutdown:
+                continue
             utils.update_SyncPause('kodi_sleep', True)
-            wait_PlayerEventsQueue()
-            EmbyServer_DisconnectAll()
+            xbmc.log("EMBY.hooks.monitor: Suspending server connections", xbmc.LOGINFO)
+            try:
+                wait_PlayerEventsQueue()
+            except Exception as Error:
+                xbmc.log(f"EMBY.hooks.monitor: Cannot finish playback: {type(Error).__name__}", xbmc.LOGWARNING)
+            finally:
+                EmbyServer_DisconnectAll()
+                SleepToken = object()
         elif SystemEvent[0] == 'System.OnQuit':
             ShutDown()
         elif SystemEvent[0] == 'Other.managelibsselection':
@@ -148,8 +175,24 @@ def opensettings():
 def poll_Events(XbmcMonitor):
     IsScanningMusicOld = False
     IsScanningVideoOld = False
+    ObservedSleep = None
+    Remaining = 0
+    NextCheck = 0
 
-    while not XbmcMonitor.waitForAbort(0.2 if (IsScanningVideoOld or IsScanningMusicOld) else 0.5):
+    while not utils.SystemShutdown:
+        Interval = 0.2 if (IsScanningVideoOld or IsScanningMusicOld) else 0.5
+        if XbmcMonitor.waitForAbort(Interval):
+            return
+        # Count time spent polling only after an actual OnSleep. A suspended
+        # process cannot poll. No wall clock, screen state or wake timer needed.
+        if SleepToken is not ObservedSleep:
+            ObservedSleep = SleepToken
+            Remaining = 30
+        if ObservedSleep is not None and Remaining > 0:
+            Remaining -= Interval
+            if Remaining <= 0:
+                SystemEventsQueue.put((("resume_if_asleep", ObservedSleep),))
+
         # Get scan status
         IsScanningMusic = xbmc.getCondVisibility('Library.IsScanningMusic')
         IsScanningVideo = xbmc.getCondVisibility('Library.IsScanningVideo')
@@ -168,6 +211,14 @@ def poll_Events(XbmcMonitor):
                 XbmcMonitor.onScanStarted("video")
             else:
                 XbmcMonitor.onScanFinished("video")
+
+        if monotonic() >= NextCheck and not utils.SystemShutdown and not utils.SyncPause.get('kodi_sleep'):
+            NextCheck = monotonic() + 2
+            for Server in list(utils.EmbyServers.values()):
+                try:
+                    Server.check_recovery(RecoveryLock, IsScanningVideo or IsScanningMusic or player.EmbyPlaying or player.PlayerBusyDelay)
+                except Exception as Error:
+                    xbmc.log(f"EMBY.hooks.monitor: Recovery check failed: {type(Error).__name__}", xbmc.LOGWARNING)
 
 # Mark as watched/unwatched updates
 def VideoLibrary_OnUpdate():
@@ -240,8 +291,6 @@ def VideoLibrary_OnUpdate():
                 EmbyUpdateItem = {'Progress': 0, 'KodiItemId': KodiItemId, 'KodiType': KodiType}
 
         if EmbyUpdateItem:
-            utils.ItemSkipUpdate.append(str(EmbyId))
-
             if 'Progress' in EmbyUpdateItem:
                 if 'PlayCount' in EmbyUpdateItem:
                     EmbyServer.API.set_progress(EmbyId, EmbyUpdateItem['Progress'], EmbyUpdateItem['PlayCount'])
@@ -263,7 +312,10 @@ def ServerConnect(ServerSettings):
 
 def EmbyServer_DisconnectAll():
     for EmbyServer in list(utils.EmbyServers.values()):
-        EmbyServer.stop()
+        try:
+            EmbyServer.stop()
+        except Exception as Error:
+            xbmc.log(f"EMBY.hooks.monitor: Cannot stop server: {type(Error).__name__}", xbmc.LOGERROR)
 
 def settingschanged():
     while True:
@@ -412,12 +464,17 @@ def setup():
     return "stop"
 
 def wait_PlayerEventsQueue():
+    # Dequeuing "stop" precedes session_stop(). Wait until PlayerCommands
+    # has queued the HTTP report before the HTTP worker receives QUIT.
+    Commands = ()
     if player.EmbyPlaying and player.PlayingItem["EmbyServer"]:
-        player.PlayerEventsQueue.put((("stop", '{"end":"quit"}'),))
-
-        with utils.SafeLock(player.PlayerEventsQueue.ThreadCondition):
-            while player.PlayerEventsQueue.ItemsQueue:
-                player.PlayerEventsQueue.ThreadCondition.wait(timeout=0.1)
+        Commands = (("stop", '{"end":"quit"}'),)
+    elif player.PlayerEventsQueue.isEmpty() and not player.PlayerLock.locked():
+        return
+    Done = threading.Event()
+    player.PlayerEventsQueue.put(Commands + (("barrier", Done),))
+    if not Done.wait(3):
+        xbmc.log("EMBY.hooks.monitor: Timed out waiting for playback stop", xbmc.LOGWARNING)
 
 
 def StartUp():

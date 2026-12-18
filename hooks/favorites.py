@@ -244,7 +244,6 @@ def monitor_Favorites():
 
                         # Update Emby favorites
                         if EmbyId:
-                            utils.ItemSkipUpdate.append(str(EmbyId))
                             utils.EmbyServers[ServerId].API.favorite(EmbyId, isAdded)
 
 def favorite_key(Favorite):

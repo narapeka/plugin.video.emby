@@ -57,7 +57,6 @@ class HTTP:
 
         if not self.ThreadsRunning["ASYNC"]:
             self.ThreadsRunning["ASYNC"] = True
-            self.Queues["ASYNC"].clear()
             utils.start_thread(self.async_commands, ())
 
 
@@ -623,6 +622,9 @@ class HTTP:
             ConnectionString = self.ServerData['ServerUrl']
 
         SimilarRequest = ConnectionId.startswith("SIMILAR_")
+        # Discovery has its own retry state and private sockets. An unavailable
+        # change endpoint must not tear down working playback and reset backoff.
+        ChangeQuery = ConnectionId.startswith(("CHANGES_", "SYNCQUEUE_"))
         Abort = self.RequestAbort.get(ConnectionId)
         RedirectedCrossOrigin = False
         RetryCounter = 0
@@ -649,7 +651,7 @@ class HTTP:
                     ConnectionString, ConnectionId, CloseConnection, Abort)
 
                 if StatusCodeConnect:
-                    if not SimilarRequest and StatusCodeConnect not in (601, 608, 609, 610, 611):
+                    if not ChangeQuery and not SimilarRequest and StatusCodeConnect not in (601, 608, 609, 610, 611):
                         if self.ServerData['ServerId'] in utils.EmbyServers:
                             utils.EmbyServers[self.ServerData['ServerId']].ServerReconnect(True)
 
@@ -803,7 +805,7 @@ class HTTP:
             if StatusCode == 605:
                 self.Common.socket_close(ConnectionId)
 
-                if self.ServerData['ServerId'] in utils.EmbyServers:
+                if not ChangeQuery and self.ServerData['ServerId'] in utils.EmbyServers:
                     utils.EmbyServers[self.ServerData['ServerId']].ServerReconnect(True)
 
                 self.Response[RequestId] = noData(StatusCode, {}, Binary)
@@ -840,7 +842,7 @@ class HTTP:
             if StatusCode == 503: # Service Unavailable, usually happens when server is (re)booting
                 self.Response[RequestId] = noData(StatusCode, {}, Binary)
 
-                if self.ServerData['ServerId'] in utils.EmbyServers:
+                if not ChangeQuery and self.ServerData['ServerId'] in utils.EmbyServers:
                     utils.EmbyServers[self.ServerData['ServerId']].ServerReconnect(True)
 
                 break
@@ -891,10 +893,16 @@ class HTTP:
                 else: # Regular command
                     CommandsRegular += InsertCommand
 
+            StoppedSessions = {Command[2]['PlaySessionId'] for Command in CommandsPriority
+                               if Command[1] == "Sessions/Playing/Stopped" and Command[2].get('PlaySessionId')}
             for CommandPriority in CommandsPriority: # do not interrupt priority commands
                 self.async_commands_worker(CommandPriority, True)
 
             for CommandRegular in CommandsRegular:
+                # A stop can overtake a queued time update for its own session.
+                # The initial runtime report has priority and stays before the stop.
+                if CommandRegular[1] == "Sessions/Playing/Progress" and CommandRegular[2].get('PlaySessionId') in StoppedSessions:
+                    continue
                 if self.async_commands_worker(CommandRegular, False): # Shutdown
                     self.Common.socket_close("ASYNC")
                     self.disable_thread("ASYNC")

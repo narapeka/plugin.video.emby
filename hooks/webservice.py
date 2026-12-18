@@ -1226,7 +1226,7 @@ def ready_server(ServerId, Picture):
         return None
     # A successful handshake supplies an authenticated image endpoint.
     # Playback still needs the library mappings.
-    Ready = Server.EmbySession if Picture else Server.library.SettingsLoaded
+    Ready = Server.EmbySession if Picture else Server.Online and Server.library.SettingsLoaded
     return Server if Ready else None
 
 

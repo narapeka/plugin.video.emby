@@ -3,6 +3,7 @@ import threading
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
+from time import monotonic
 from helper import utils, queue, cache, copy, paging
 from database import dbio
 from . import httpcache, metadata
@@ -61,6 +62,11 @@ class _ChangeItems:
                 self.Items.append(Change)
 
 class API:
+    # PositionTracker normally reports every 20 seconds. A missing stop must
+    # not leave the item protected indefinitely.
+    PlaybackTimeout = 60
+    StopEchoTimeout = 5
+
     def __init__(self, ServerData, ViewItems, LibrarySyncedNames, LibrarySyncedContent, LibrarySyncedKodiDBs, EmbySession, http):
         self.ServerData = ServerData
         self.ViewItems = ViewItems
@@ -71,6 +77,10 @@ class API:
         self.http = http
         self.ProcessProgress = {}
         self.ProcessProgressCondition = threading.Condition(threading.Lock())
+        self.PlaybackLock = threading.Lock()
+        self.ActivePlayback = None
+        self.PlaybackUntil = 0
+        self.RecentStops = {}
 
     def update_Progress(self, WorkerName, Value):
         with utils.SafeLock(self.ProcessProgressCondition):
@@ -663,11 +673,11 @@ class API:
 
         return Items.Items
 
-    def get_Changes(self, Queries):
+    def get_Changes(self, Queries, *, Cancel=None):
         """Keep independent connections busy while delivering results in input order."""
         Queries = iter(enumerate(Queries))
         Abort = threading.Event()
-        WorkerCount = paging.CHANGE_QUERY_WORKERS
+        WorkerCount = 1 if Cancel else paging.CHANGE_QUERY_WORKERS
         NextResult = 0
 
         with ExitStack() as Connections:
@@ -688,7 +698,7 @@ class API:
                     Pending[Future] = (Index, Query, ConnectionId)
 
                 while Pending or Ready:
-                    if utils.SystemShutdown:
+                    if utils.SystemShutdown or (Cancel and Cancel()):
                         raise InterruptedError("Change discovery cancelled")
 
                     # Keep the number of prefetched responses bounded if an early query stalls.
@@ -970,6 +980,25 @@ class API:
         else:
             self.http.Queues["ASYNC"].put((("DELETE", f"Sessions/{session_id}/Users/{user_id}", {}, False),))
 
+    def filter_playback_update(self, Item):
+        # UserDataChanged has no originating session and no one-to-one relation
+        # to our reports. Each API instance belongs to one server.
+        Key = (self.ServerData['UserId'], str(Item['ItemId']))
+        Position = Item.get('PlaybackPositionTicks')
+        with utils.SafeLock(self.PlaybackLock):
+            Now = monotonic()
+            if self.ActivePlayback and self.ActivePlayback[0] == Key and Now < self.PlaybackUntil:
+                # Kodi owns this file while it is playing. Favorites are independent.
+                return {'ItemId': Item['ItemId'], 'IsFavorite': Item.get('IsFavorite')}
+
+            Stop = self.RecentStops.get(Key)
+            if Stop and Position is not None:
+                if Now < Stop[0] and Position == Stop[1]:
+                    # Avoid rewinding Kodi's own bookmark. Keep unrelated changes.
+                    return dict(Item, PlaybackPositionTicks=None, PlayedPercentage=None)
+                del self.RecentStops[Key]
+        return Item
+
     def session_playing(self, EmbySessionInfo, PlaylistKodi, PlaylistEmby, PlaylistPosition, *, ReportProgress=False):
         EmbySessionInfoLocal, PlaylistEmby = update_sessioninfo(EmbySessionInfo, "", PlaylistKodi, PlaylistEmby, PlaylistPosition)
         Commands = (("POST", "Sessions/Playing", EmbySessionInfoLocal, True),)
@@ -979,16 +1008,33 @@ class API:
             Progress = EmbySessionInfoLocal.copy()
             Progress['EventName'] = "TimeUpdate"
             Commands += (("POST", "Sessions/Playing/Progress", Progress, True),)
+        Key = (self.ServerData['UserId'], str(EmbySessionInfo['ItemId']))
+        with utils.SafeLock(self.PlaybackLock):
+            self.ActivePlayback = (Key, EmbySessionInfo['PlaySessionId'])
+            self.PlaybackUntil = monotonic() + self.PlaybackTimeout
+            self.RecentStops.pop(Key, None)
         self.http.Queues["ASYNC"].put(Commands)
         return PlaylistEmby
 
     def session_progress(self, EmbySessionInfo, EventName, PlaylistKodi, PlaylistEmby, PlaylistPosition):
         EmbySessionInfoLocal, PlaylistEmby = update_sessioninfo(EmbySessionInfo, EventName, PlaylistKodi, PlaylistEmby, PlaylistPosition)
+        with utils.SafeLock(self.PlaybackLock):
+            if self.ActivePlayback and self.ActivePlayback[1] == EmbySessionInfo['PlaySessionId']:
+                self.PlaybackUntil = monotonic() + self.PlaybackTimeout
         self.http.Queues["ASYNC"].put((("POST", "Sessions/Playing/Progress", EmbySessionInfoLocal, False),))
         return PlaylistEmby
 
     def session_stop(self, EmbySessionInfo):
         httpcache.delete(EmbySessionInfo["PlaySessionId"])
+        with utils.SafeLock(self.PlaybackLock):
+            if self.ActivePlayback and self.ActivePlayback[1] == EmbySessionInfo['PlaySessionId']:
+                Key = self.ActivePlayback[0]
+                self.ActivePlayback = None
+                Now = monotonic()
+                self.RecentStops = {K: Stop for K, Stop in self.RecentStops.items() if Stop[0] > Now}
+                Position = EmbySessionInfo.get('PositionTicks') or 0
+                if 0 < Position < (EmbySessionInfo.get('RunTimeTicks') or 0):
+                    self.RecentStops[Key] = (Now + self.StopEchoTimeout, Position)
         self.http.Queues["ASYNC"].put((("POST", "Sessions/Playing/Stopped", EmbySessionInfo, True),))
 
     def session_logout(self):
