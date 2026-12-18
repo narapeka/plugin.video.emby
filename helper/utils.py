@@ -79,6 +79,7 @@ WidgetRefresh = {"video": False, "music": False}
 WidgetRefreshCount = {"video": 0, "music": 0}
 SyncFavorites = False
 LibraryIndependentProgress = False
+Artwork4K = False
 Dialog = xbmcgui.Dialog()
 WizardCompleted = True
 sslverify = False
@@ -1039,6 +1040,7 @@ def InitSettings():
     load_settings_bool('startsyncenabled')
     load_settings_bool('SyncFavorites')
     load_settings_bool('LibraryIndependentProgress')
+    load_settings_bool('Artwork4K')
     load_settings_bool('PauseSyncDuringPlaybackStateChange')
 
     CustomName = Addon.getSetting('customDeviceName').strip()
@@ -1283,6 +1285,8 @@ mkDir(FolderUserdataThumbnails)
 
 # Init settings
 InitSettings()
+# Keep serving the previous sizes while a change is awaiting confirmation.
+ActiveArtwork4K = Artwork4K
 # Keep the current resume policy until the add-on starts again.
 MovieResumeOwnerEnabled = not LibraryIndependentProgress
 

@@ -15,6 +15,7 @@ from . import utils, xmls, cache
 
 LibraryMenu = {"LibraryAdd": utils.Translate(33154), "LibraryRemove": utils.Translate(33184), "LibraryUpdate": utils.Translate(33139), "LibraryRepair": utils.Translate(33140), "RefreshBoxsets": utils.Translate(33098)}
 ResetLock = threading.Lock()
+PendingImageCacheClear = Path(xbmcvfs.translatePath(utils.FolderAddonUserdata)) / "clear-image-cache.pending"
 
 # Build plugin menu
 def listing(Handle, ServerId="", Media=""):
@@ -640,12 +641,62 @@ def clear_media_databases():
             dbio.DBCloseRW(DbId, "factoryreset", SQLs)
 
 
-def clear_image_cache():
-    with utils.SafeLock(ResetLock):
-        if utils.SystemShutdown or not utils.Dialog.yesno(heading=utils.addon_name, message=utils.Translate(33086)):
-            return
+def change_artwork_resolution(RestartPending):
+    utils.close_dialog(10140) # addonsettings
+    MessageId = 33931 if utils.Artwork4K else 33932
+    Choice = utils.Dialog.yesnocustom(
+        heading=utils.Translate(33929), message=f"{utils.Translate(MessageId)}\n{utils.Translate(33934)}",
+        nolabel=utils.Translate(222), yeslabel=utils.Translate(33935), customlabel=utils.Translate(33936))
+    if Choice not in (1, 2):
+        utils.set_settings_bool("Artwork4K", utils.ActiveArtwork4K)
+        return False
 
-        utils.close_dialog(10146) # addoninformation
+    try:
+        RestartRequired = xmls.artwork_settings(utils.Artwork4K)
+    except Exception as Error:
+        xbmc.log(f"EMBY.helper.pluginmenu: Cannot change artwork resolution: {Error}", xbmc.LOGERROR)
+        utils.set_settings_bool("Artwork4K", utils.ActiveArtwork4K)
+        utils.Dialog.ok(heading=utils.addon_name, message=utils.Translate(33937))
+        return False
+
+    if RestartRequired or RestartPending:
+        # Kodi reads its cache limits on startup. Don't refill a cleared
+        # cache at the old resolution while waiting for Kodi to restart.
+        if Choice == 1:
+            try:
+                PendingImageCacheClear.touch()
+            except OSError as Error:
+                xbmc.log(f"EMBY.helper.pluginmenu: Cannot schedule image cache cleanup: {Error}", xbmc.LOGERROR)
+                utils.Dialog.ok(heading=utils.addon_name, message=utils.Translate(33933))
+        return True
+
+    utils.ActiveArtwork4K = utils.Artwork4K
+    if Choice == 1:
+        clear_image_cache(Confirmed=True)
+    return False
+
+
+def clear_pending_image_cache():
+    # Only clear after consuming the request, even if the profile is now read-only.
+    try:
+        PendingImageCacheClear.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as Error:
+        xbmc.log(f"EMBY.helper.pluginmenu: Cannot consume image cache cleanup request: {Error}", xbmc.LOGERROR)
+        utils.Dialog.ok(heading=utils.addon_name, message=utils.Translate(33933))
+        return
+    clear_image_cache(Confirmed=True)
+
+
+def clear_image_cache(*, Confirmed=False):
+    with utils.SafeLock(ResetLock):
+        if utils.SystemShutdown:
+            return
+        if not Confirmed:
+            if not utils.Dialog.yesno(heading=utils.addon_name, message=utils.Translate(33086)):
+                return
+            utils.close_dialog(10146) # addoninformation
         try:
             delete_thumbnail_cache()
         except Exception as Error:

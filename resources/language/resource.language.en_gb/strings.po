@@ -841,7 +841,7 @@ msgid "Timeouts and workers"
 msgstr ""
 
 msgctxt "#33911"
-msgid "Lists"
+msgid "Lists and artwork"
 msgstr ""
 
 msgctxt "#33912"
@@ -910,4 +910,40 @@ msgstr ""
 
 msgctxt "#33928"
 msgid "Emby database"
+msgstr ""
+
+msgctxt "#33929"
+msgid "4K artwork"
+msgstr ""
+
+msgctxt "#33930"
+msgid "Request backdrops up to 3840 × 2160 and posters up to 960 × 1440. This uses more data, memory and storage. Changing Kodi’s image cache limits requires a restart."
+msgstr ""
+
+msgctxt "#33931"
+msgid "Enable 4K artwork? Kodi will restart if it needs to raise the image cache limits for all sources."
+msgstr ""
+
+msgctxt "#33932"
+msgid "Disable 4K artwork? Kodi will restart if it needs to restore the previous image cache limits."
+msgstr ""
+
+msgctxt "#33933"
+msgid "Automatic cleanup failed. Use Clear Kodi image cache under Maintenance."
+msgstr ""
+
+msgctxt "#33934"
+msgid "Clearing removes all cached Kodi images, including non-Emby images. Otherwise, existing images keep their current resolution."
+msgstr ""
+
+msgctxt "#33935"
+msgid "Apply and clear"
+msgstr ""
+
+msgctxt "#33936"
+msgid "Apply only"
+msgstr ""
+
+msgctxt "#33937"
+msgid "Could not update advancedsettings.xml. The previous artwork setting is still in use."
 msgstr ""

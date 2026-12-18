@@ -754,7 +754,7 @@ def GetRequest(client, Payload, isDelayedContent, isPicture, isAudio, isVideo):
         return defer_server_request(client, "server-" + uuid.uuid4().hex, MetaData)
 
     if isPicture:
-        Params = artwork.image_params(MetaData['ImageProfile'], MetaData['ImageTag'])
+        Params = artwork.image_params(MetaData['ImageProfile'], MetaData['ImageTag'], utils.ActiveArtwork4K)
         Params['api_key'] = Server.ServerData['AccessToken']
         client.sendall(f"HTTP/1.1 307 Temporary Redirect\r\nServer: Emby-Next-Gen\r\nConnection: close\r\nLocation: {Server.ServerData['ServerUrl']}/emby/Items/{MetaData['EmbyId']}/Images/{MetaData['ImageType']}/{MetaData['ImageIndex']}?{urlencode(Params)}\r\nAccept-Ranges: none\r\nContent-Length: 0\r\n\r\n".encode())
         return

@@ -178,6 +178,12 @@
         </category>
         <category id="Interface" label="30235" help="">
             <group id="1" label="33911">
+                <setting id="Artwork4K" type="boolean" label="33929" help="33930">
+                    <level>1</level>
+                    <default>false</default>
+                    <control type="toggle"/>
+                </setting>
+
                 <setting id="maxnodeitems" type="integer" label="33402" help="33403">
                     <level>1</level>
                     <default>25</default>
