@@ -1,4 +1,5 @@
 import os
+from io import StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from xml.etree import ElementTree
@@ -10,10 +11,14 @@ from . import utils
 InitialSettings = Path(__file__).parent.parent / "resources" / "initial-settings"
 AdvancedSettingsPath = "special://profile/advancedsettings.xml"
 ArtworkLimits = {"imageres": 1440, "fanartres": 2160}
+LegacyRepository = ("kodi.emby.tv", "http://kodi.emby.tv")
+ProfileSources = {
+    "files": ("e4kng", "https://MediaBrowser.github.io/e4kng_kodi_repo/"),
+    "video": ("emby-for-kodi-next-gen-addon-video", utils.ProxyBaseUrl),
+    "music": ("emby-for-kodi-next-gen-addon-music", utils.ProxyBaseUrl),
+}
 
 
-# Create master lock compatible sources.
-# Also add the e4kng source.
 def get_Section(FileData, Id):
     PosStart = FileData.find(f"<{Id}>")
 
@@ -21,7 +26,7 @@ def get_Section(FileData, Id):
         PosEnd = FileData.find(f"</{Id}>")
 
         if PosEnd == -1:
-            xbmc.log(f"EMBY.helper.xmls: special://profile/sources.xml file corrupted, {Id} section", xbmc.LOGERROR)
+            xbmc.log(f"EMBY.helper.xmls: Missing closing tag for {Id}", xbmc.LOGERROR)
         else:
             return FileData[PosStart + len(f"<{Id}>"):PosEnd]
 
@@ -53,94 +58,76 @@ def get_value(Id, Data):
 
     return ""
 
+def _matches_source(source, pair):
+    paths = source.findall("path")
+    name, url = pair
+    if source.findtext("name") != name or len(paths) != 1:
+        return False
+    if pair in (LegacyRepository, ProfileSources["files"]):
+        return (paths[0].text or "").rstrip("/") == url.rstrip("/")
+    return paths[0].text == url
+
+
+def _ensure_repository(files):
+    name, url = ProfileSources["files"]
+    entries = files.findall("source")
+    current = [item for item in entries if _matches_source(item, ProfileSources["files"])]
+    legacy = [item for item in entries if _matches_source(item, LegacyRepository)]
+    if current:
+        for item in legacy + current[1:]:
+            files.remove(item)
+        return bool(legacy) or len(current) > 1
+
+    # Do not rename a custom source or duplicate an existing alias.
+    if any(item.findtext("name") == name for item in entries) or any(
+            (path.text or "").rstrip("/") == url.rstrip("/") for path in files.findall("source/path")):
+        return False
+
+    if legacy:
+        legacy[0].find("name").text = name
+        legacy[0].find("path").text = url
+        for item in legacy[1:]:
+            files.remove(item)
+    else:
+        _add_source(files, name, url)
+    return True
+
+
+def _add_source(parent, name, url):
+    source = ElementTree.SubElement(parent, "source")
+    ElementTree.SubElement(source, "name").text = name
+    ElementTree.SubElement(source, "path", pathversion="1").text = url
+    ElementTree.SubElement(source, "allowsharing").text = "false"
+
+
 def sources():
-    Filepath = 'special://profile/sources.xml'
-    FileData = utils.readFileString(Filepath)
-    Changed = not FileData
-    SectionMain = get_Section(
-        FileData or utils.readFileString(str(InitialSettings / "sources.xml")), "sources"
-    )
-    SectionData = get_Section(SectionMain, "files")
+    """Set up Kodi sources on first install and after a reset only."""
+    profile = "special://profile/sources.xml"
+    try:
+        path = xbmcvfs.translatePath(profile)
+        virtual = "://" in path
+        if virtual:
+            source = StringIO(utils.readFileString(profile)) if xbmcvfs.exists(profile) else None
+        else:
+            source = Path(path) if os.path.isfile(path) and os.path.getsize(path) else None
+        root = _read_config(source or InitialSettings / "sources.xml", "sources").getroot()
+        changed = source is None
+        for section, (name, url) in ProfileSources.items():
+            parent = root.find(section)
+            if parent is None:
+                parent = ElementTree.SubElement(root, section)
+            if section == "files":
+                changed |= _ensure_repository(parent)
+            elif not any(item.findtext("name") == name for item in parent.findall("source")):
+                _add_source(parent, name, url)
+                changed = True
 
-    if not SectionData:
-        SectionMain += '\n    <files>'
-        SectionMain += '\n        <source>'
-        SectionMain += '\n            <name>e4kng</name>'
-        SectionMain += '\n            <path pathversion="1">https://MediaBrowser.github.io/e4kng_kodi_repo/</path>'
-        SectionMain += '\n            <allowsharing>false</allowsharing>'
-        SectionMain += '\n        </source>'
-        SectionMain += '\n    </files>'
-        Changed = True
-    else:
-        if '<name>kodi.emby.tv</name>' in SectionData:
-            SectionData = SectionData.replace("<name>kodi.emby.tv</name>", "<name>e4kng</name>")
-            SectionData = SectionData.replace('<path pathversion="1">http://kodi.emby.tv</path>', '<path pathversion="1">https://MediaBrowser.github.io/e4kng_kodi_repo/</path>')
-            SectionMain = replace_Section("files", SectionData, SectionMain)
-            Changed = True
-        elif '<name>e4kng</name>' not in SectionData:
-            SectionData += '\n        <source>'
-            SectionData += '\n            <name>e4kng</name>'
-            SectionData += '\n            <path pathversion="1">https://MediaBrowser.github.io/e4kng_kodi_repo/</path>'
-            SectionData += '\n            <allowsharing>false</allowsharing>'
-            SectionData += '\n        </source>'
-            SectionMain = replace_Section("files", SectionData, SectionMain)
-            Changed = True
+        if changed:
+            write = utils.writeFile if virtual else utils.writeFileAtomic
+            write(profile, ElementTree.tostring(root, encoding="utf-8", xml_declaration=True))
+    except (OSError, ElementTree.ParseError, ValueError) as error:
+        xbmc.log(f"EMBY.helper.xmls: Cannot update {profile}: {error}", xbmc.LOGERROR)
 
-    SectionData = get_Section(SectionMain, "video")
-
-    if not SectionData:
-        SectionMain += '\n    <video>'
-        SectionMain += '\n        <source>'
-        SectionMain += '\n            <name>emby-for-kodi-next-gen-addon-video</name>'
-        SectionMain += '\n            <path pathversion="1">http://127.0.0.1:57342/</path>'
-        SectionMain += '\n            <allowsharing>false</allowsharing>'
-        SectionMain += '\n        </source>'
-        SectionMain += '\n    </video>'
-        Changed = True
-    else:
-        SectionChanged = False
-
-        if '<name>emby-for-kodi-next-gen-addon-video</name>' not in SectionData:
-            SectionData += '\n        <source>'
-            SectionData += '\n            <name>emby-for-kodi-next-gen-addon-video</name>'
-            SectionData += '\n            <path pathversion="1">http://127.0.0.1:57342/</path>'
-            SectionData += '\n            <allowsharing>false</allowsharing>'
-            SectionData += '\n        </source>'
-            SectionChanged = True
-
-        if SectionChanged:
-            SectionMain = replace_Section("video", SectionData, SectionMain)
-            Changed = True
-
-    SectionData = get_Section(SectionMain, "music")
-
-    if not SectionData:
-        SectionMain += '\n    <music>'
-        SectionMain += '\n        <source>'
-        SectionMain += '\n            <name>emby-for-kodi-next-gen-addon-music</name>'
-        SectionMain += '\n            <path pathversion="1">http://127.0.0.1:57342/</path>'
-        SectionMain += '\n            <allowsharing>false</allowsharing>'
-        SectionMain += '\n        </source>'
-        SectionMain += '\n    </music>'
-        Changed = True
-    else:
-        SectionChanged = False
-
-        if '<name>emby-for-kodi-next-gen-addon-music</name>' not in SectionData:
-            SectionData += '\n        <source>'
-            SectionData += '\n            <name>emby-for-kodi-next-gen-addon-music</name>'
-            SectionData += '\n            <path pathversion="1">http://127.0.0.1:57342/</path>'
-            SectionData += '\n            <allowsharing>false</allowsharing>'
-            SectionData += '\n        </source>'
-            SectionChanged = True
-
-        if SectionChanged:
-            SectionMain = replace_Section("music", SectionData, SectionMain)
-            Changed = True
-
-    if Changed:
-        SectionMain = f'<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n<sources>\n{SectionMain}\n</sources>'
-        utils.writeFile(Filepath, SectionMain.encode("utf-8"))
 
 # Settings table for audio and subtitle tracks.
 def load_defaultvideosettings():
@@ -362,11 +349,6 @@ def artwork_settings(enabled):
 
 
 def reset_configuration():
-    sources = {
-        "files": ("kodi.emby.tv", "http://kodi.emby.tv"),
-        "video": ("emby-for-kodi-next-gen-addon-video", utils.ProxyBaseUrl),
-        "music": ("emby-for-kodi-next-gen-addon-music", utils.ProxyBaseUrl),
-    }
     rules = {
         "network/curlclienttimeout": str(utils.curltimeouts),
         "videolibrary/dateadded": "0",
@@ -389,10 +371,10 @@ def reset_configuration():
 
         changed_sections = set()
         if name == "sources":
-            for section, (source_name, source_path) in sources.items():
+            for section, pair in ProfileSources.items():
                 for parent in root.findall(section):
                     for source in parent.findall("source"):
-                        if source.findtext("name") == source_name and [item.text for item in source.findall("path")] == [source_path]:
+                        if _matches_source(source, pair) or (section == "files" and _matches_source(source, LegacyRepository)):
                             parent.remove(source)
                             changed_sections.add(parent)
         else:

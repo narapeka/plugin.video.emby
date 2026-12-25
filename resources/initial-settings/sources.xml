@@ -2,8 +2,8 @@
 <sources>
     <files>
         <source>
-            <name>kodi.emby.tv</name>
-            <path pathversion="1">http://kodi.emby.tv</path>
+            <name>e4kng</name>
+            <path pathversion="1">https://MediaBrowser.github.io/e4kng_kodi_repo/</path>
             <allowsharing>false</allowsharing>
         </source>
     </files>

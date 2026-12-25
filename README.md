@@ -1,8 +1,8 @@
 # Emby for Kodi Next Gen 定制版
 
-`x12.5.4.7` 基于 [官方 12.5.4](https://github.com/MediaBrowser/plugin.video.emby/tree/3bba0989bf6c66f1a66de30a631847807d7174d6)，可在 **普通 Kodi 和 CoreELEC** 上独立使用。日常浏览使用 **Kodi 原生资料库**，观看进度、已看状态和收藏与 Emby 双向同步。
+`x12.5.5.1` 基于 [官方 12.5.5](https://github.com/MediaBrowser/plugin.video.emby/tree/426ce6ff944292dab5ceb75ffcc0be9e72c1b932)，可在 **普通 Kodi 和 CoreELEC** 上独立使用。日常浏览使用 **Kodi 原生资料库**，观看进度、已看状态和收藏与 Emby 双向同步。
 
-## 相比官方 12.5.4 的通用变更
+## 相比官方 12.5.5 的通用变更
 
 ### 同步性能
 
@@ -75,6 +75,7 @@
 ## 安装与升级
 
 - **首次安装**可在 Kodi 中选择「从 ZIP 文件安装」，完成配置后按提示重启。参阅[上游安装指南](https://github.com/MediaBrowser/plugin.video.emby/wiki)。
+- **软件源**在首装和恢复出厂设置时使用 [e4kng](https://MediaBrowser.github.io/e4kng_kodi_repo/)。正常升级保留现有软件源，不额外重启 Kodi。
 - **从官方版切换**建议全新安装并重新同步。依赖原始文件路径的第三方插件可能无法识别 HTTP 播放地址。
 - **升级现有定制版**无需为剧集选版和相似作品接口全量重同步。Gen 会从 Kodi 一次性补齐可用的电影 TMDb 映射，不根据历史书签推断播放来源。
 - **离线期间的删除记录**依赖服务器端 Kodi Companion。未安装时仍会补查新增和修改。
